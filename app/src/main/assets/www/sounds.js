@@ -51,9 +51,10 @@ const TUNES = {
   nearly: [[G5, 0, 0.35], [D5, 0.16, 0.6]],
   join: [[C5, 0, 0.4], [G5, 0.12, 0.5], [C6, 0.24, 0.9]],
   page: [[A5, 0, 0.25]],
+  lock: [[G5, 0, 0.3], [C6, 0.09, 0.6]],
 };
 
-/** Play one of: cast, win, nearly, join, page. */
+/** Play one of: cast, win, nearly, join, page, lock. */
 export function chime(kind) {
   const ac = audio();
   const tune = TUNES[kind];

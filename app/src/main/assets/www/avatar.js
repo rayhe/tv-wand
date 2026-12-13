@@ -49,10 +49,14 @@ function rng(seed) {
 
 const pick = (r, list) => list[Math.floor(r() * list.length)];
 
-/** A stable look and name for a wand. */
-export function designFor(key) {
+/**
+ * A stable look and name for a wand.
+ * @param kind 'witch' or 'wizard'; left out, the wand's name decides
+ */
+export function designFor(key, kind = null) {
   const r = rng(hashString(key));
-  const kind = r() < 0.5 ? 'witch' : 'wizard';
+  const rolled = r() < 0.5 ? 'witch' : 'wizard';
+  if (kind !== 'witch' && kind !== 'wizard') kind = rolled;
   const [robe, trim] = pick(r, ROBES);
   return {
     kind,
@@ -144,6 +148,20 @@ export class Avatar {
     this.body.scale.setScalar(0.001);
   }
 
+  /** Become somebody else (witch to wizard, say) where it stands. */
+  restyle(design) {
+    this.design = design;
+    const old = [...this.body.children, this.shadow];
+    for (const part of old) {
+      part.removeFromParent();
+      part.traverse((o) => {
+        o.geometry?.dispose();
+        o.material?.dispose();
+      });
+    }
+    this._build();
+  }
+
   _build() {
     const d = this.design;
     const robe = mat(d.robe);
@@ -217,6 +235,21 @@ export class Avatar {
       mouth.rotation.z = Math.PI;
       mouth.position.set(0, -0.055, 0.118);
       this.head.add(mouth);
+      const blush = mat(0xf08a9a, { roughness: 0.9 });
+      for (const s of [-1, 1]) {
+        const cheek = new THREE.Mesh(new THREE.SphereGeometry(0.024, 8, 6), blush);
+        cheek.scale.z = 0.3;
+        cheek.position.set(s * 0.078, -0.03, 0.098);
+        this.head.add(cheek);
+        // A plait over each shoulder.
+        const plait = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.018, 0.34, 6), hairMat);
+        plait.position.set(s * 0.125, -0.24, 0.05);
+        plait.rotation.z = s * 0.12;
+        this.head.add(plait);
+        const tie = new THREE.Mesh(new THREE.SphereGeometry(0.026, 6, 5), trim);
+        tie.position.set(s * 0.145, -0.4, 0.05);
+        this.head.add(tie);
+      }
     }
 
     // Pointed hat, built from stacked frustums that each bend a little.
@@ -251,6 +284,17 @@ export class Avatar {
       const star = new THREE.Mesh(new THREE.OctahedronGeometry(0.035), mat(0xffe08a, { emissive: 0x806020 }));
       star.position.set(0, 0.12, 0.125);
       hat.add(star);
+    } else {
+      // A bow on the hat band.
+      for (const s of [-1, 1]) {
+        const loop = new THREE.Mesh(new THREE.ConeGeometry(0.04, 0.075, 4), trim);
+        loop.rotation.z = s * Math.PI / 2; // points in, towards the knot
+        loop.position.set(s * 0.04, 0.035, 0.16);
+        hat.add(loop);
+      }
+      const knot = new THREE.Mesh(new THREE.SphereGeometry(0.018, 6, 5), trim);
+      knot.position.set(0, 0.035, 0.162);
+      hat.add(knot);
     }
 
     // Arms. The avatar faces +Z, so +X is its left hand: screen-right, the wand side.
@@ -285,6 +329,7 @@ export class Avatar {
     shadow.rotation.x = -Math.PI / 2;
     shadow.position.y = 0.004;
     this.root.add(shadow);
+    this.shadow = shadow;
   }
 
   _arm(side, robe, trim, skin) {

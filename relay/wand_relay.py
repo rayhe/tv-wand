@@ -252,10 +252,10 @@ class SimWand:
 
     def _sample(self, heading_rate, elevation_rate):
         s, c = math.sin(self.elevation), math.cos(self.elevation)
-        # In the sensor's own axes, as a real wand reports them: the tip is -x
+        # In the sensor's own axes, as a real wand reports them: the tip is +y
         # and the top is +z (WAND_ALIGNMENT in the app's tracker.js).
-        gyro = (-heading_rate * s, elevation_rate, heading_rate * c)
-        accel = (-s, 0.0, c)
+        gyro = (elevation_rate, heading_rate * s, heading_rate * c)
+        accel = (0.0, s, c)
         clamp = lambda v: max(-32768, min(32767, round(v)))  # noqa: E731
         return struct.pack("<6h", *[clamp(g / GYRO_SCALE) for g in gyro], *[clamp(a / ACCEL_SCALE) for a in accel])
 

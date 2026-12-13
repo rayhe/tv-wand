@@ -11,7 +11,7 @@
 // The pads still count when they are used: letting go of a full grip ends the
 // drawing straight away, the way the wand itself works.
 
-import { rotate, tipOf } from './orientation.js';
+import { tipOf } from './orientation.js';
 import { findAtEnd, matchSpells, pathLength } from './spellmatch.js';
 
 const START_SPEED = 0.6; // rad/s the tip must sweep to begin a drawing...
@@ -38,23 +38,23 @@ const unit = (v) => {
  * The flat sheet a drawing is made on: the plane square to where the wand
  * points, with "right" and "up" as the caster sees them.
  *
- * Pointing roughly forward, up is simply up. Held upright like a torch there
- * is no up left, so the wand is read like a joystick instead: tipping it away
- * from the caster is up. Which way "away" is comes from the forearm, which a
- * fist grip keeps along one side of the wand (see tracker.js).
+ * Pointing roughly forward, up is simply up. Held upright like a torch (or
+ * pointed at the floor) there is no up left, so the wand is read like a
+ * joystick instead: tipping it away from the caster, towards the screen, is
+ * up, and the caster's right is right.
  *
  * @param f unit vector the wand points along (world frame)
- * @param q the wand's orientation, used only when upright
+ * @param forward level unit vector from the caster to the screen, used only when upright
  */
-export function sheetFor(f, q) {
+export function sheetFor(f, forward = [1, 0, 0]) {
   if (Math.abs(f[2]) < UPRIGHT) {
     const right = unit(cross(f, [0, 0, 1]));
     return { f, right, up: cross(right, f), upright: false };
   }
-  const away = rotate(q, [0, -1, 0]);
-  const flat = Math.hypot(away[0], away[1]) > 0.2 ? unit([away[0], away[1], 0]) : [1, 0, 0];
-  const up = unit([flat[0] - f[0] * dot(flat, f), flat[1] - f[1] * dot(flat, f), flat[2] - f[2] * dot(flat, f)]);
-  return { f, right: cross(up, f), up, upright: true };
+  const side = cross(forward, [0, 0, 1]); // the caster's right
+  const along = dot(side, f);
+  const right = unit([side[0] - f[0] * along, side[1] - f[1] * along, side[2] - f[2] * along]);
+  return { f, right, up: f[2] > 0 ? cross(f, right) : cross(right, f), upright: true };
 }
 
 /**
@@ -91,6 +91,7 @@ export class StrokeCatcher {
     this._fastSince = 0;
     this._slowSince = 0;
     this._recent = []; // [t, dir] from just before a drawing starts
+    this._forward = [1, 0, 0]; // level, from the caster to the screen
     this._dirs = [];
     this._times = [];
     this._sheet = null;
@@ -110,12 +111,13 @@ export class StrokeCatcher {
   }
 
   /** One sample from MotionTracker.onSample. */
-  sample(t, q, tipSpeed) {
+  sample(t, q, tipSpeed, yawOffset = 0) {
     const dt = this._lastT ? Math.min(100, Math.max(0, t - this._lastT)) : 0;
     this._lastT = t;
     this.speed += (tipSpeed - this.speed) * (1 - Math.exp(-dt / SMOOTH_MS));
     const dir = tipOf(q);
-    this._q = q;
+    // q's world is turned by yawOffset to face the screen, so seen from q's world the screen is this way.
+    this._forward = [Math.cos(yawOffset), -Math.sin(yawOffset), 0];
 
     if (!this.drawing) {
       this._recent.push([t, dir]);
@@ -126,7 +128,7 @@ export class StrokeCatcher {
       }
       if (!this._fastSince) this._fastSince = t;
       if (t - this._fastSince < START_MS) return;
-      this._begin(t, q);
+      this._begin();
       return;
     }
 
@@ -149,7 +151,7 @@ export class StrokeCatcher {
     if (t - this._startedAt >= MAX_MS) return this._finish(t, 'long');
   }
 
-  _begin(t, q) {
+  _begin() {
     this.drawing = true;
     this._startedAt = this._recent[0][0];
     this._dirs = [];
@@ -162,7 +164,7 @@ export class StrokeCatcher {
       }
     }
     this._recent = [];
-    this._sheet = sheetFor(this._dirs[0], q);
+    this._sheet = sheetFor(this._dirs[0], this._forward);
     this._slowSince = 0;
     this._grippedMs = 0;
     this._fullGrip = this.pads === 0x0f;
@@ -181,7 +183,7 @@ export class StrokeCatcher {
     let i = this._times.length;
     while (i > 0 && this._times[i - 1] >= from) i--;
     if (this._dirs.length - i < 8) return null;
-    return describe(this._dirs.slice(i), this._q, this._lastT - this._times[i], 'peek', false);
+    return describe(this._dirs.slice(i), this._forward, this._lastT - this._times[i], 'peek', false);
   }
 
   /** Forget what has been drawn so far; the drawing carries on from here. */
@@ -202,15 +204,15 @@ export class StrokeCatcher {
     while (n > 2 && this._times[n - 1] > endT) n--;
     const dirs = this._dirs.slice(0, n);
     const ms = endT - this._startedAt;
-    const drawing = dirs.length >= 4 ? describe(dirs, this._q, ms, reason, this._grippedMs / Math.max(1, ms) > 0.5) : null;
+    const drawing = dirs.length >= 4 ? describe(dirs, this._forward, ms, reason, this._grippedMs / Math.max(1, ms) > 0.5) : null;
     this.onEnd?.(drawing && drawing.path >= MIN_PATH && drawing.span >= MIN_SPAN ? drawing : null);
   }
 }
 
 /** Lay recorded pointing directions out on a sheet centred on the drawing. */
-function describe(dirs, q, ms, reason, gripped) {
+function describe(dirs, forward, ms, reason, gripped) {
   const mid = unit(dirs.reduce((s, d) => [s[0] + d[0], s[1] + d[1], s[2] + d[2]], [0, 0, 0]));
-  const sheet = sheetFor(mid, q);
+  const sheet = sheetFor(mid, forward);
   const points = dirs.map((d) => onSheet(sheet, d));
   let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
   for (const [x, y] of points) {
@@ -218,7 +220,7 @@ function describe(dirs, q, ms, reason, gripped) {
     y0 = Math.min(y0, y); y1 = Math.max(y1, y);
   }
   return {
-    points, dirs, sheet, q: q.slice(), ms, reason, gripped, at: performance.now(),
+    points, dirs, sheet, forward: forward.slice(), ms, reason, gripped, at: performance.now(),
     path: pathLength(points),
     span: Math.max(x1 - x0, y1 - y0),
   };
@@ -226,7 +228,7 @@ function describe(dirs, q, ms, reason, gripped) {
 
 /** Two drawings made one after the other, as one. */
 export function joined(a, b) {
-  return describe(a.dirs.concat(b.dirs), b.q, a.ms + b.ms, b.reason, a.gripped || b.gripped);
+  return describe(a.dirs.concat(b.dirs), b.forward, a.ms + b.ms, b.reason, a.gripped || b.gripped);
 }
 
 export const closeEnough = (a, b) => a && b && b.at - b.ms - a.at < JOIN_MS;

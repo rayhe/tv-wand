@@ -8,7 +8,8 @@ import { Stage } from './stage.js';
 import { Avatar, designFor } from './avatar.js';
 import { NativeWand, bridge, hexToBytes, nativeTransport, nullTransport } from './native-wand.js';
 import { startRelay } from './relay.js';
-import { ALIGNMENT, MotionTracker, bodyToRaw } from './tracker.js';
+import { MotionTracker, alignment, bodyToRaw, recall, remember, tipSource } from './tracker.js';
+import { startRitual } from './ritual.js';
 import { eulerOf } from './orientation.js';
 import { Macro, LED, BUTTON_SENSITIVITY } from './wand.js';
 import { castFromPolylines, startDemo } from './demo.js';
@@ -38,7 +39,11 @@ const gripPreset = BUTTON_SENSITIVITY[params.get('grip')] ? params.get('grip') :
 // normal, or strict.
 const easeName = EASE[params.get('ease')] ? params.get('ease') : 'easy';
 const ease = EASE[easeName];
+// Witches or wizards: ?kind=witch (the default), wizard, or mixed (decided by
+// each wand's name). Tapping a name tag swaps that one, and the wand keeps it.
+const defaultKind = params.get('kind') === 'wizard' ? 'wizard' : params.get('kind') === 'mixed' ? null : 'witch';
 let lastProgressAt = performance.now(); // when a spell was last cast or the card last turned
+let ritual = null; // "Wands up!" (ritual.js), made below
 const lessons = startLessons($('#lesson'), { onLesson: introduce });
 // The circle only talks when somebody real is holding a wand.
 voiceWhen(() => [...players.values()].some((p) => !p.demo));
@@ -46,6 +51,7 @@ voiceWhen(() => [...players.values()].some((p) => !p.demo));
 /** Say what the card now shows and how to draw it. */
 function introduce(lesson, { asked = false } = {}) {
   lastProgressAt = performance.now();
+  if (ritual?.active) return; // the card is covered; it is introduced when the wands are ready
   if (asked) chime('page');
   say(`${asked ? '' : 'Now try '}${spellName(lesson.key)}. ${lesson.say}`, { now: asked });
 }
@@ -100,10 +106,13 @@ class Player {
   constructor(wand, { demo = false, design = null } = {}) {
     this.wand = wand;
     this.demo = demo;
+    // A demo wizard, or one of the relay's pretend wands: nobody is holding it.
+    this.pretend = demo || /^MCW-SIM/.test(wand.name);
     this.design = design ?? designFor(wand.name);
     this.colour = '#' + hex6(this.design.trim);
     this.avatar = new Avatar(this.design);
-    this.tracker = new MotionTracker();
+    this.tracker = new MotionTracker(this.pretend ? null : wand.name);
+    this.moved = false; // has anybody picked it up yet
     this.catcher = new StrokeCatcher();
     this.info = {};
     this.battery = null;
@@ -128,9 +137,10 @@ class Player {
     this.tag.style.setProperty('--trim', this.colour);
     this.tag.innerHTML = '<div class="tag-name"></div><div class="tag-stars"></div><div class="tag-sub"></div>';
     this.tag.querySelector('.tag-name').textContent = this.design.name;
+    this.tag.addEventListener('click', () => this.swapKind());
     $('#tags').append(this.tag);
 
-    this.tracker.onSample = (t, q, speed) => this.catcher.sample(t, q, speed);
+    this.tracker.onSample = (t, q, speed, yawOffset) => this.catcher.sample(t, q, speed, yawOffset);
     this.catcher.onStart = () => {
       this.ink = [];
       this.avatar.casting = true;
@@ -142,7 +152,14 @@ class Player {
     };
     this.catcher.onEnd = (drawing) => this.onDrawing(drawing);
 
-    wand.addEventListener('imu', (e) => this.tracker.push(e.detail.samples));
+    wand.addEventListener('imu', (e) => {
+      this.tracker.push(e.detail.samples);
+      // Picked up: a wand lying on a table turns at nothing like this rate.
+      if (!this.moved && this.tracker.steady > 0.8) {
+        this.moved = true;
+        wandIsMoving(this);
+      }
+    });
     wand.addEventListener('buttons', (e) => this.onButtons(e.detail));
     wand.addEventListener('thresholds', (e) => { this.thresholds = e.detail.values; });
     wand.addEventListener('spell', (e) => this.onWandSpell(e.detail.name));
@@ -198,14 +215,30 @@ class Player {
     this.tag.classList.toggle('low', this.battery?.state === 'low' || this.battery?.state === 'critical');
   }
 
+  /** Witch or wizard: tapping the name tag swaps this one, and the wand keeps it. */
+  swapKind() {
+    const kind = this.design.kind === 'witch' ? 'wizard' : 'witch';
+    if (!this.demo) remember(`kind:${this.wand.name}`, kind);
+    this.design = freshDesign(this.wand.name, kind, this);
+    this.colour = '#' + hex6(this.design.trim);
+    this.tag.style.setProperty('--trim', this.colour);
+    this.tag.querySelector('.tag-name').textContent = this.design.name;
+    this.avatar.restyle(this.design);
+    stage.joinFx(this.avatar);
+    chime('page');
+    say(`Hello, ${this.design.name.split(' ')[0]}!`, { now: true });
+  }
+
   /** The wand recognised a spell by itself (all four pads were held). */
   onWandSpell(name) {
+    if (ritual.active) return;
     const key = spellKey(name);
     this.cast(key, { aimed: key === lessons.aim, name: shapeFor(name)?.name ?? name.replace(/_/g, ' ') });
   }
 
   /** Is the card's spell at the end of what this wand has drawn so far? */
   peek() {
+    if (ritual.active) return;
     const began = performance.now();
     const found = judgeLive(this.catcher.peek(PEEK_BACK_MS), lessons.aim, ease);
     this.matchMs += (performance.now() - began - this.matchMs) * 0.1;
@@ -223,7 +256,7 @@ class Player {
     this.avatar.casting = false;
     this.tag.classList.remove('casting');
     const followThrough = performance.now() - this.lastCast.at < AFTER_CAST_MS;
-    if (!drawing) {
+    if (!drawing || ritual.active) {
       lessons.settle(this, this.colour, null, 'none');
       return;
     }
@@ -332,6 +365,7 @@ class Player {
   }
 
   leave() {
+    ritual.leave(this);
     stage.remove(this.avatar);
     lessons.settle(this, this.colour, null, 'none');
     this.tag.classList.add('gone');
@@ -379,11 +413,14 @@ function renderStatus() {
   } else if (n === 0) {
     main.textContent = connecting.size ? `Summoning ${[...connecting.values()].join(', ')}…` : 'Wake a wand to join the circle';
     sub.textContent = 'Give it a flick or squeeze the grip. Wands connect by themselves.';
+  } else if (ritual?.active) {
+    main.textContent = ritual.phase === 'up' ? 'Wands up! Point at the ceiling' : 'Now point at the screen';
+    sub.textContent = 'Hold it still until your name lights up';
   } else {
     main.textContent = 'Draw the shape with your wand, then freeze!';
     sub.textContent = connecting.size
       ? `Summoning ${[...connecting.values()].join(', ')}…`
-      : problem || `${n} ${n === 1 ? 'wand' : 'wands'} in the circle  ·  Wake another wand to join`;
+      : problem || `${n} ${n === 1 ? 'wand' : 'wands'} in the circle  ·  Tap a name to swap witch and wizard`;
   }
   document.body.classList.toggle('empty', n === 0);
   // Past a handful of characters the name tags would cover the whole screen.
@@ -400,12 +437,19 @@ function frameScene() {
 
 // ---------- Native events ----------
 
-/** A design whose name nobody in the circle has yet: collisions re-roll with a salt. */
-function freshDesign(name) {
-  const taken = new Set([...players.values()].map((p) => p.design.name));
-  let design = designFor(name);
-  for (let i = 2; taken.has(design.name) && i < 32; i++) design = designFor(`${name}#${i}`);
+/** A design whose first name nobody in the circle has yet: collisions re-roll with a salt. */
+function freshDesign(name, kind = null, except = null) {
+  const first = (full) => full.split(' ')[0];
+  const taken = new Set([...players.values()].filter((p) => p !== except).map((p) => first(p.design.name)));
+  let design = designFor(name, kind);
+  for (let i = 2; taken.has(first(design.name)) && i < 40; i++) design = designFor(`${name}#${i}`, kind);
   return design;
+}
+
+/** Witch or wizard for this wand: what it was last swapped to, else the default. */
+function kindFor(name) {
+  const kept = recall(`kind:${name}`);
+  return kept === 'witch' || kept === 'wizard' ? kept : defaultKind;
 }
 
 /** A wand's BLE address rotates, so one wand can join the circle twice. The serial is stable. */
@@ -428,7 +472,7 @@ function addNativeWand(id, name) {
   connecting.delete(id);
   if (players.has(id)) return;
   const wand = new NativeWand(id, name, wandTransport);
-  const player = new Player(wand, { design: freshDesign(wand.name) });
+  const player = new Player(wand, { design: freshDesign(wand.name, kindFor(wand.name)) });
   players.set(id, player);
   wand.open().catch(() => {});
 }
@@ -500,6 +544,10 @@ function heard(text) {
     lessons.request(spell.key);
     return spell.name;
   }
+  if (/ wands? (up|ready) /.test(words)) {
+    ritual.begin();
+    return 'wands up';
+  }
   if (/ (next|skip|another) /.test(words)) lessons.skip(1);
   else if (/ (back|again|before) /.test(words)) lessons.skip(/ again /.test(words) ? 0 : -1);
   else return null;
@@ -511,6 +559,39 @@ window.tvwand = {
     for (const ev of events) handlers[ev.type]?.(ev);
   },
 };
+
+// ---------- Wands up! ----------
+
+ritual = startRitual($('#ritual'), {
+  wands: () => [...players.values()].filter((p) => !p.pretend),
+  say,
+  chime,
+  onLock: (player) => stage.joinFx(player.avatar),
+  onPhase: () => renderStatus(),
+  onEnd({ changed }) {
+    lastProgressAt = performance.now();
+    renderStatus();
+    if (changed) toast('The wands were the other way round. Fixed, and remembered.');
+    say('Ready!', { now: true });
+    lessons.skip(0); // show the card again and say what is on it
+  },
+});
+
+// The first time real wands meet a circle whose tip setting nobody has
+// checked, ask for a "Wands up!" without being told to. Once per launch.
+let ritualOffered = false;
+function wandIsMoving(player) {
+  if (player.pretend) return;
+  if (ritual.active) {
+    ritual.join(player);
+    return;
+  }
+  if (ritualOffered || tipSource() !== 'measured') return;
+  ritualOffered = true;
+  setTimeout(() => ritual.begin(), 1500);
+}
+
+$('#wands-up').addEventListener('click', () => ritual.begin());
 
 // ---------- Remote control ----------
 
@@ -567,6 +648,7 @@ function onKey(key) {
   else if (key === 'menu' && demosAllowed()) toggleDemo();
   else if (key === 'right') lessons.skip(1);
   else if (key === 'left') lessons.skip(-1);
+  else if (key === 'up') ritual.begin();
 }
 
 // Keyboard equivalents, for testing in a desktop browser.
@@ -575,17 +657,19 @@ window.addEventListener('keydown', (e) => {
   else if (e.key === 'm' || e.key === 'ContextMenu') onKey('menu');
   else if (e.key === 'ArrowRight') onKey('right');
   else if (e.key === 'ArrowLeft') onKey('left');
+  else if (e.key === 'ArrowUp' || e.key === 'u') onKey('up');
 });
 
-// Touchscreens (Portal and similar): tap re-centres where there is no remote or
-// keyboard. Deliberately nothing else — a stray long press should not change
-// what is on screen.
+// Touchscreens (Portal and similar): a tap on the picture re-centres, where
+// there is no remote or keyboard. The things made for tapping (a name tag, the
+// "Wands up!" button, the version label) do their own job instead.
 {
   let downAt = 0;
   window.addEventListener('touchstart', () => { downAt = Date.now(); }, { passive: true });
   window.addEventListener('touchend', (e) => {
     if (!downAt) return;
-    if (e.touches.length === 0 && Date.now() - downAt < 600) onKey('center');
+    const control = e.target instanceof Element && e.target.closest('.tag, button, #version');
+    if (!control && e.touches.length === 0 && Date.now() - downAt < 600) onKey('center');
     downAt = 0;
   }, { passive: true });
   window.addEventListener('touchcancel', () => { downAt = 0; }, { passive: true });
@@ -641,7 +725,7 @@ function refreshTelemetry() {
       + `${relay.rttMs === null ? '' : ` · ${relay.rttMs} ms`} · ${relay.drops} drop${relay.drops === 1 ? '' : 's'}`);
   }
   rows.push(`up      ${formatUptime(now)}${gripPreset ? ` · grip ${gripPreset}` : ''}`);
-  rows.push(`casting <span class="dim">${easeName} · tip ${ALIGNMENT.tip} · card</span> ${spellName(lessons.aim)}`);
+  rows.push(`casting <span class="dim">${easeName} · tip ${alignment().tip} (${tipSource()}${ritual.last.at ? `, ${ritual.last.votes} held up` : ''}) · card</span> ${spellName(lessons.aim)}`);
   rows.push(`scene   ${players.size} wand${players.size === 1 ? '' : 's'} · ${fps} fps`);
 
   for (const [id, p] of players) {
@@ -695,6 +779,7 @@ function refreshTelemetry() {
 <span>${rate} · ${s ? s.bps : 0} B/s · last ${age} · batt ${batt}</span>
 <span class="dim">${meta}</span>
 <span class="dim">${tilt} · ${kinds}</span>
+<span class="dim">gyro at rest ${p.tracker.offsetKnown ? p.tracker.offset.map((v) => v.toFixed(3)).join(' ') : 'not measured yet'}</span>
 <span>grip ${dots} <span class="dim">sens ${sens}</span> · ${cast}</span>
 <span class="dim">tip ${p.catcher.speed.toFixed(1)} rad/s · look ${p.matchMs.toFixed(1)} ms · ${drew}</span></div>`);
   }
@@ -718,6 +803,7 @@ if (params.has('telemetry')) setTelemetry(true);
 
 stage.onFrame((dt) => {
   frames++;
+  ritual.tick();
   for (const p of players.values()) p.frame(dt);
   for (const p of departing) {
     p.avatar.update(dt, null);
@@ -727,12 +813,12 @@ stage.onFrame((dt) => {
 setInterval(() => { for (const p of players.values()) p.watchdog(); }, 2000);
 
 // For poking at from chrome://inspect (adb) or a desktop devtools console.
-window.wandCircle = { stage, players, lessons, heard };
+window.wandCircle = { stage, players, lessons, heard, ritual };
 listenInBrowser(heard);
 
 // A card nobody has got for a while: say how to draw it again.
 setInterval(() => {
-  if (!players.size || performance.now() - lastProgressAt < 35_000) return;
+  if (!players.size || ritual.active || performance.now() - lastProgressAt < 35_000) return;
   lastProgressAt = performance.now();
   say(lessons.lesson.say, { quietFor: 6000 });
 }, 5000);
