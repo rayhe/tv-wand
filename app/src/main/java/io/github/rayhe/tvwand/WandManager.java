@@ -102,7 +102,7 @@ final class WandManager {
      */
     private final Set<String> known = new LinkedHashSet<>();
 
-    private static final String PREFS = "wandcircle";
+    private static final String PREFS = MainActivity.PREFS;
     private static final String PREF_KNOWN = "knownWands";
     private static final long KNOWN_PUMP_MS = 10_000;
     private static final long KNOWN_RETRY_MS = 20_000;
@@ -311,7 +311,10 @@ final class WandManager {
             if (scanFailures > VARIANTS.length) {
                 // Every configuration failed: this stack cannot scan at all.
                 // Keep the retries slow, and lean on known wand addresses instead.
-                listener.onStatus("no-scan", "This device cannot scan for Bluetooth, so wands are reached by address");
+                // (Classic discovery was tried as another way in: on a Portal+
+                // startDiscovery() runs, but twenty rounds of it reported only
+                // BR/EDR devices and never an LE one, so a wand is not heard.)
+                listener.onStatus("no-scan", "This device cannot scan for Bluetooth. Run a wand relay for it (see the README).");
                 main.removeCallbacks(restartScan);
                 main.postDelayed(WandManager.this::startScan, 60_000);
                 return;
@@ -365,6 +368,7 @@ final class WandManager {
             int state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR);
             if (state == BluetoothAdapter.STATE_ON) {
                 startScan();
+                pumpKnown();
             } else if (state == BluetoothAdapter.STATE_TURNING_OFF || state == BluetoothAdapter.STATE_OFF) {
                 scanning = false;
                 main.removeCallbacks(restartScan);

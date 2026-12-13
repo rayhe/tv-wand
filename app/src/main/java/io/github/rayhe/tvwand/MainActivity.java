@@ -2,17 +2,25 @@ package io.github.rayhe.tvwand;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.ActivityManager;
+import android.app.AlarmManager;
+import android.app.PendingIntent;
 import android.bluetooth.BluetoothAdapter;
+import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
+import android.webkit.RenderProcessGoneDetail;
+import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
@@ -35,6 +43,17 @@ import java.util.List;
  *
  * Native -> page: batched events delivered to window.tvwand.onNative([...]).
  * Page -> native: the TvWandNative JavaScript interface.
+ *
+ * Settings arrive as launch extras and are remembered, so a relaunch from the
+ * home screen, after a reboot or by BootReceiver behaves the same way:
+ *
+ *   --es relay ws://host:port[,ws://other:port]   wands come from a relay ("none" clears it)
+ *   --es query "grip=7/10&demowands=3"            extra page parameters ("none" clears them)
+ *   --ez live true|false    stay up: start at boot, show over the lock screen, keep
+ *                           the wands when another app comes in front
+ *   --ez pin true|false     screen-pin the app, so nothing else can come in front
+ *   --ei return SECONDS     come back to the front this long after leaving it (0 = never)
+ *   --ez telemetry true     open the telemetry panel (not remembered)
  */
 public final class MainActivity extends Activity implements WandManager.Listener {
     /** Served from assets/www. A real https origin keeps ES modules and localStorage working. */
@@ -46,7 +65,11 @@ public final class MainActivity extends Activity implements WandManager.Listener
     private static final String START_URL = "http://" + ORIGIN_HOST + "/index.html";
     private static final int REQ_PERMISSIONS = 1;
     private static final int REQ_ENABLE_BT = 2;
+    private static final int REQ_RETURN = 3;
     private static final long FLUSH_MS = 16;
+    private static final String TAG = "WandCircle";
+    static final String PREFS = "wandcircle";
+    static final String PREF_LIVE = "live";
 
     private WebView web;
     private WandManager wands;
@@ -55,6 +78,10 @@ public final class MainActivity extends Activity implements WandManager.Listener
     private String relay; // ws://host:port when wands come from a relay host
     private boolean showTelemetry;
     private String extraQuery; // raw extra query parameters, e.g. demowands=10
+    private boolean live; // an always-on display rather than an app somebody opens
+    private boolean pin; // screen-pin the task
+    private int returnSeconds; // come back to the front after this long away; 0 = never
+    private boolean pinTried;
 
     // Events are batched to one evaluateJavascript call per frame: IMU packets
     // from several wands would otherwise flood the UI thread.
@@ -67,6 +94,18 @@ public final class MainActivity extends Activity implements WandManager.Listener
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
         WebView.setWebContentsDebuggingEnabled(true); // chrome://inspect over adb
+        wands = new WandManager(this, this);
+        applyFlags(getIntent());
+        applyWandExtras(getIntent());
+        if (live) showOverLockScreen();
+        buildWebView();
+        web.loadUrl(startUrl());
+        requestBluetoothPermissions();
+    }
+
+    /** Also called again if the WebView's renderer dies, to start over with a fresh one. */
+    private void buildWebView() {
+        pageReady = false;
         web = new WebView(this);
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
@@ -89,12 +128,21 @@ public final class MainActivity extends Activity implements WandManager.Listener
         web.addJavascriptInterface(new Bridge(), "TvWandNative");
         setContentView(web);
         hideSystemUi();
+    }
 
-        wands = new WandManager(this, this);
-        applyFlags(getIntent());
-        applyWandExtras(getIntent());
-        web.loadUrl(startUrl());
-        requestBluetoothPermissions();
+    /** An always-on display should come up by itself after a reboot, lock screen or not. */
+    @SuppressWarnings("deprecation")
+    private void showOverLockScreen() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true);
+        } else {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED);
+        }
+    }
+
+    /** A TV is somebody's TV; anything else this runs on (a Portal, a tablet on a stand) is a display. */
+    static boolean liveByDefault(Context ctx) {
+        return !ctx.getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK);
     }
 
     /** The scene, plus ?relay=... when wands arrive over the network instead. */
@@ -114,21 +162,31 @@ public final class MainActivity extends Activity implements WandManager.Listener
     }
 
     private void applyFlags(Intent intent) {
-        if (intent == null) return;
-        String extra = intent.getStringExtra("relay");
-        if (extra != null) {
-            relay = extra.trim().isEmpty() ? null : extra.trim();
-            getSharedPreferences("wandcircle", MODE_PRIVATE).edit()
-                    .putString("relay", relay == null ? "" : relay).apply();
-        } else {
-            String saved = getSharedPreferences("wandcircle", MODE_PRIVATE).getString("relay", "");
-            relay = saved == null || saved.isEmpty() ? null : saved;
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        if (intent != null) {
+            SharedPreferences.Editor edit = prefs.edit();
+            String extra = intent.getStringExtra("relay");
+            if (extra != null) edit.putString("relay", clearable(extra));
+            String query = intent.getStringExtra("query");
+            if (query != null) edit.putString("query", clearable(query));
+            if (intent.hasExtra("live")) edit.putBoolean(PREF_LIVE, intent.getBooleanExtra("live", true));
+            if (intent.hasExtra("pin")) edit.putBoolean("pin", intent.getBooleanExtra("pin", false));
+            if (intent.hasExtra("return")) edit.putInt("return", Math.max(0, intent.getIntExtra("return", 0)));
+            edit.apply();
+            if (intent.hasExtra("telemetry")) showTelemetry = intent.getBooleanExtra("telemetry", false);
         }
-        if (intent.hasExtra("telemetry")) {
-            showTelemetry = intent.getBooleanExtra("telemetry", false);
-        }
-        String query = intent.getStringExtra("query");
-        if (query != null) extraQuery = query.trim();
+        String savedRelay = prefs.getString("relay", "");
+        relay = savedRelay == null || savedRelay.isEmpty() ? null : savedRelay;
+        extraQuery = prefs.getString("query", "");
+        live = prefs.getBoolean(PREF_LIVE, liveByDefault(this));
+        pin = prefs.getBoolean("pin", false);
+        returnSeconds = prefs.getInt("return", 0);
+    }
+
+    /** An empty string is awkward to pass through adb, so "none" clears a setting too. */
+    private static String clearable(String value) {
+        String v = value.trim();
+        return v.equalsIgnoreCase("none") ? "" : v;
     }
 
     /** Wands can be handed to the app on launch: adb shell am start ... --es wand AA:BB:.. */
@@ -148,11 +206,59 @@ public final class MainActivity extends Activity implements WandManager.Listener
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        String before = relay;
-        boolean telemetryBefore = showTelemetry;
+        String before = startUrl();
         applyFlags(intent);
         applyWandExtras(intent);
-        if (!java.util.Objects.equals(before, relay) || telemetryBefore != showTelemetry) web.loadUrl(startUrl());
+        if (live) showOverLockScreen();
+        if (relay != null) wands.stop(); // the relay host has the wands now
+        else requestBluetoothPermissions();
+        if (!before.equals(startUrl())) web.loadUrl(startUrl());
+        pinTried = false;
+        pinIfAsked();
+    }
+
+    /**
+     * Screen-pin the task. Without device-owner rights the system may ask the
+     * viewer to confirm, or (on a Portal) do nothing at all; `adb shell am task
+     * lock` pins without asking, which is what relay/portal_live.py does.
+     */
+    private void pinIfAsked() {
+        if (!pin || pinTried) return;
+        pinTried = true; // once per launch: a declined prompt should not come back on every resume
+        ActivityManager am = getSystemService(ActivityManager.class);
+        if (am != null && am.getLockTaskModeState() != ActivityManager.LOCK_TASK_MODE_NONE) return;
+        try {
+            startLockTask();
+        } catch (RuntimeException e) {
+            Log.i(TAG, "pin refused: " + e);
+        }
+    }
+
+    // ---------- Coming back to the front ----------
+
+    private PendingIntent returnIntent() {
+        Intent i = new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        return PendingIntent.getActivity(this, REQ_RETURN, i,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    }
+
+    /**
+     * Off unless asked for (--ei return SECONDS): the app cannot tell a video
+     * call from an idle home screen, so it should not barge back in by default.
+     * A non-wakeup alarm, so a display that was put to sleep stays asleep.
+     */
+    private void scheduleReturn() {
+        AlarmManager alarms = getSystemService(AlarmManager.class);
+        if (alarms == null) return;
+        if (live && returnSeconds > 0) {
+            alarms.set(AlarmManager.ELAPSED_REALTIME,
+                    SystemClock.elapsedRealtime() + returnSeconds * 1000L, returnIntent());
+        }
+    }
+
+    private void cancelReturn() {
+        AlarmManager alarms = getSystemService(AlarmManager.class);
+        if (alarms != null) alarms.cancel(returnIntent());
     }
 
     private void hideSystemUi() {
@@ -174,6 +280,10 @@ public final class MainActivity extends Activity implements WandManager.Listener
 
     private void requestBluetoothPermissions() {
         if (relay != null) return; // the relay host does the Bluetooth work
+        if (permitted) {
+            maybeStart();
+            return;
+        }
         List<String> missing = new ArrayList<>();
         for (String p : neededPermissions()) {
             if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) missing.add(p);
@@ -225,14 +335,18 @@ public final class MainActivity extends Activity implements WandManager.Listener
     protected void onResume() {
         super.onResume();
         hideSystemUi();
-        if (permitted && pageReady) wands.start();
+        cancelReturn();
+        if (relay == null && permitted && pageReady) wands.start();
+        pinIfAsked();
     }
 
     @Override
     protected void onStop() {
         super.onStop();
-        // Let the wands go when the app is backgrounded, so a phone app can have them.
-        wands.stop();
+        // Let the wands go when the app is backgrounded, so a phone app can have
+        // them. An always-on display keeps them: it is coming back.
+        if (!live) wands.stop();
+        scheduleReturn();
     }
 
     @Override
@@ -414,6 +528,29 @@ public final class MainActivity extends Activity implements WandManager.Listener
         @Override
         public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
             pageReady = false;
+        }
+
+        @Override
+        public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+            if (!request.isForMainFrame()) return;
+            Log.i(TAG, "page failed to load (" + error.getDescription() + "), retrying");
+            view.postDelayed(() -> view.loadUrl(startUrl()), 2000);
+        }
+
+        /**
+         * The renderer was killed (low memory) or crashed. Left alone that takes
+         * the whole app down with it; a display that is meant to stay up builds a
+         * fresh WebView instead. Connected wands are replayed to the new page.
+         */
+        @Override
+        public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+            Log.i(TAG, "renderer gone (crashed=" + detail.didCrash() + "), rebuilding the page");
+            if (view == web) {
+                view.destroy();
+                buildWebView();
+                web.loadUrl(startUrl());
+            }
+            return true;
         }
     }
 

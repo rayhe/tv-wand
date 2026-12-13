@@ -1,58 +1,103 @@
 #!/usr/bin/env python3
-"""wand-relay — connect a Magic Caster Wand on a machine that can see it and
-serve it over a WebSocket so a device that cannot (a Meta Portal, whose
+"""wand-relay — connect Magic Caster Wands on a machine that can see them and
+serve them over a WebSocket, so a device that cannot (a Meta Portal, whose
 Bluetooth stack has no working BLE scanner and cannot address a random-address
 peripheral) can still run the scene.
 
     uv run --with bleak --with websockets python wand_relay.py [--port 8770]
+    python wand_relay.py --simulate 2 --no-ble     # pretend wands, no Bluetooth
+
+The relay listens all the time: it never stops scanning, a wand that wakes up
+is connected within a second or two, and the link is kept whether or not an app
+is watching. Apps come and go; each gets the current wands when it connects.
 
 Protocol (JSON, one object per frame, both directions):
+    -> {"type": "hello", "relay": "0.2.0", "wands": [mac, ...]}   first frame
     -> {"type": "found", "id": mac, "name": "MCW-xxxx"}
     -> {"type": "connected", "id": mac, "name": ...}
     -> {"type": "disconnected", "id": mac}
     -> {"type": "notify", "id": mac, "hex": "..."}
     -> {"type": "battery", "id": mac, "level": 87}
     -> {"type": "status", "code": "...", "text": "..."}
+    -> {"type": "pong", "t": ...}
     <- {"type": "write", "id": mac, "hex": "..."}
     <- {"type": "disconnect", "id": mac}
+    <- {"type": "ping", "t": ...}
 """
 
 import argparse
 import asyncio
+import collections
 import json
 import logging
-
-from bleak import BleakClient, BleakScanner
-from websockets.exceptions import ConnectionClosed
+import math
+import random
+import struct
 
 SERVICE = "57420001-587e-48a0-974c-544d6163c577"
 COMMAND = "57420002-587e-48a0-974c-544d6163c577"
 NOTIFY = "57420003-587e-48a0-974c-544d6163c577"
 BATTERY_LEVEL = "00002a19-0000-1000-8000-00805f9b34fb"
 NAME_PREFIX = "MCW-"
+VERSION = "0.2.0"
+MAX_WANDS = 16
+BACKLOG = 400  # frames queued for one app before motion packets are shed
+MSG_IMU = 0x2C
 
 log = logging.getLogger("wand-relay")
 
-clients = set()
-wands = {}  # address -> WandLink
+clients = set()  # Client
+wands = {}  # address -> WandLink | SimWand
 current_scanner = None
-lock = asyncio.Lock()
 
 
-async def broadcast(msg):
+class Client:
+    """One connected app.
+
+    Frames go through a queue with a single writer, so they leave in the order
+    the wand sent them, and an app on a bad link sheds motion packets instead of
+    backing the wands up. Spells, buttons and connection events are never shed.
+    """
+
+    def __init__(self, ws):
+        self.ws = ws
+        self.queue = collections.deque()
+        self.wake = asyncio.Event()
+        self.shed = 0
+
+    def push(self, data, lossy=False):
+        if lossy and len(self.queue) >= BACKLOG:
+            self.shed += 1
+            return
+        self.queue.append(data)
+        self.wake.set()
+
+    async def pump(self):
+        while True:
+            await self.wake.wait()
+            self.wake.clear()
+            while self.queue:
+                await self.ws.send(self.queue.popleft())
+
+
+def broadcast(msg, lossy=False):
     if not clients:
         return
     data = json.dumps(msg)
-    for ws in list(clients):
-        try:
-            await ws.send(data)
-        except Exception:
-            clients.discard(ws)
+    for client in clients:
+        client.push(data, lossy)
+
+
+def notify_frame(address, data):
+    """A wand notification, on its way to every app."""
+    broadcast({"type": "notify", "id": address, "hex": bytes(data).hex()},
+              lossy=bool(data) and data[0] == MSG_IMU)
 
 
 class WandLink:
-    def __init__(self, address, name):
-        self.address = address
+    def __init__(self, device, name):
+        self.device = device
+        self.address = device.address
         self.name = name
         self.client = None
         self.connected = False
@@ -63,10 +108,14 @@ class WandLink:
         self.loop = asyncio.get_event_loop()
 
     async def connect(self):
+        from bleak import BleakClient
+
         if self.connected:
             return
         log.info("connecting to %s (%s)", self.name, self.address)
-        self.client = BleakClient(self.address, disconnected_callback=self._gone)
+        # The device object, not just its address: it carries the address type,
+        # which a random-address peripheral cannot be reached without.
+        self.client = BleakClient(self.device, disconnected_callback=self._gone, timeout=20.0)
         try:
             await self.client.connect()
             await self.client.start_notify(NOTIFY, self._notified)
@@ -75,13 +124,17 @@ class WandLink:
             self.connecting = False
             await self.close()
             wands.pop(self.address, None)  # let the next advert try again
+            broadcast({"type": "disconnected", "id": self.address})
             return
         self.connecting = False
         self.connected = True
         self.last_packet = self.loop.time()
-        log.info("connected to %s", self.name)
-        await broadcast({"type": "connected", "id": self.address, "name": self.name})
-        await broadcast({"type": "status", "code": "relay", "text": "Relay connected"})
+        try:
+            props = ",".join(self.client.services.get_characteristic(COMMAND).properties)
+        except Exception:
+            props = "?"
+        log.info("connected to %s (command: %s)", self.name, props)
+        broadcast({"type": "connected", "id": self.address, "name": self.name})
         asyncio.ensure_future(self._read_battery())
 
     async def _read_battery(self):
@@ -89,46 +142,49 @@ class WandLink:
             value = await self.client.read_gatt_char(BATTERY_LEVEL)
             if value:
                 self.battery = value[0]
-                await broadcast({"type": "battery", "id": self.address, "level": self.battery})
+                broadcast({"type": "battery", "id": self.address, "level": self.battery})
         except Exception:
             pass
 
     def _gone(self, _client):
-        self.loop.create_task(self._dropped())
+        self.loop.call_soon_threadsafe(lambda: self.loop.create_task(self._dropped()))
 
     async def _dropped(self):
         if not self.connected:
             return
         self.connected = False
         log.info("lost %s", self.name)
-        wands.pop(self.address, None)
-        await broadcast({"type": "disconnected", "id": self.address})
-        await broadcast({"type": "status", "code": "wake-wand",
-                         "text": "Wake the wand again to rejoin"})
+        if wands.get(self.address) is self:
+            wands.pop(self.address, None)
+        broadcast({"type": "disconnected", "id": self.address})
+        broadcast({"type": "status", "code": "wake-wand", "text": "A wand dozed off. Wake it to rejoin."})
 
     def _notified(self, _char, data: bytearray):
         # bleak calls this on the event loop already
         self.last_packet = self.loop.time()
-        self.loop.create_task(
-            broadcast({"type": "notify", "id": self.address, "hex": bytes(data).hex()})
-        )
+        notify_frame(self.address, data)
 
     async def write(self, data: bytes):
         if not self.connected or self.client is None:
             return
         self.writes += 1
-        if self.writes <= 6:
-            log.info("%s: write %s", self.name, data.hex())
+        began = self.loop.time()
+        how = "acknowledged"
         # Acknowledged writes first: a Write Command (no response) is dropped
         # silently by this wand when it is busy, which looks like "the wand
         # never lights up".
         try:
             await self.client.write_gatt_char(COMMAND, data, response=True)
-        except Exception:
+        except Exception as first:
+            how = "unacknowledged after %s" % type(first).__name__
             try:
                 await self.client.write_gatt_char(COMMAND, data, response=False)
             except Exception as e:
                 log.warning("write failed (%s) %s: %s", self.name, data.hex(), e)
+                return
+        took = (self.loop.time() - began) * 1000
+        if self.writes <= 12 or took > 1500:
+            log.info("%s: write %s (%s, %.0f ms)", self.name, data.hex()[:24], how, took)
 
     async def alive(self):
         """Cheap liveness probe: the link can look connected long after it died."""
@@ -150,10 +206,151 @@ class WandLink:
             self.client = None
 
 
+# ---------- Pretend wands, for testing the whole path without hardware ----------
+
+GYRO_SCALE = 0.0010908308  # raw -> rad/s
+ACCEL_SCALE = 0.00048828125  # raw -> g
+
+# Each shape maps t in [0, 1] to a tip position in radians, as demo.js does.
+SIM_CASTS = [
+    ("Lumos", lambda t: (0.05 * math.sin(t * 6), 0.3 - 0.6 * t)),
+    ("Incendio", lambda t: (-0.35 + 0.7 * t, 0.2 * (abs(((t * 4) % 2) - 1) * 2 - 1))),
+    ("Wingardium_Leviosa", lambda t: (-0.35 + 0.6 * (t / 0.75), 0.18 * math.sin((t / 0.75) * math.pi)) if t < 0.75
+        else (0.25 + 0.1 * ((t - 0.75) / 0.25), -0.3 * ((t - 0.75) / 0.25))),
+    ("Protego", lambda t: (0.3 * math.cos(t * 2 * math.pi), 0.3 * math.sin(t * 2 * math.pi))),
+    ("Aguamenti", lambda t: (-0.35 + 0.7 * t, 0.25 * math.sin(t * math.pi))),
+    ("Expecto_Patronum", lambda t: (0.35 * t * math.cos(t * 14), 0.35 * t * math.sin(t * 14))),
+]
+
+
+class SimWand:
+    """Speaks the wand's wire format: motion all the time and, every few
+    seconds, a grip-hold, a gesture and the spell it "recognised". It answers
+    the same commands a real wand does, so the app cannot tell the difference.
+    """
+
+    TICK = 0.02  # one motion packet per tick
+    PER_PACKET = 2  # samples per packet
+
+    def __init__(self, n):
+        self.n = n
+        self.address = "51:4D:00:00:00:%02X" % n
+        self.name = "MCW-SIM%d" % n
+        self.connected = False
+        self.connecting = True
+        self.battery = 60 + (n * 13) % 40
+        self.last_packet = 0.0
+        self.streaming = False
+        self.index = 0
+        self.elevation = 0.15
+        self.heading = 0.0
+        self.task = None
+
+    def _send(self, data):
+        if self.connected:
+            notify_frame(self.address, bytes(data))
+
+    def _sample(self, heading_rate, elevation_rate):
+        s, c = math.sin(self.elevation), math.cos(self.elevation)
+        gyro = (heading_rate * s, -elevation_rate, heading_rate * c)
+        accel = (s, 0.0, c)
+        clamp = lambda v: max(-32768, min(32767, round(v)))  # noqa: E731
+        return struct.pack("<6h", *[clamp(g / GYRO_SCALE) for g in gyro], *[clamp(a / ACCEL_SCALE) for a in accel])
+
+    def _imu(self, samples):
+        if not self.streaming:
+            return
+        self._send(struct.pack("<BHB", MSG_IMU, self.index & 0xFFFF, len(samples)) + b"".join(samples))
+        self.index += 1
+
+    async def run(self):
+        await asyncio.sleep(1.0 + self.n * 0.7)
+        broadcast({"type": "found", "id": self.address, "name": self.name})
+        await asyncio.sleep(0.8)
+        self.connecting = False
+        self.connected = True
+        log.info("pretend wand %s is up", self.name)
+        broadcast({"type": "connected", "id": self.address, "name": self.name})
+        broadcast({"type": "battery", "id": self.address, "level": self.battery})
+        cast = self.n  # so several pretend wands do not cast in unison
+        dt = self.TICK / self.PER_PACKET
+        while self.connected:
+            # Rest, with a little wobble.
+            for _ in range(int(random.uniform(2.0, 4.5) / self.TICK)):
+                self._imu([self._sample(random.uniform(-0.03, 0.03), random.uniform(-0.03, 0.03))
+                           for _ in range(self.PER_PACKET)])
+                await asyncio.sleep(self.TICK)
+            if not self.connected:
+                break
+            # Fingers land one by one, then the gesture, then let go.
+            spell, shape = SIM_CASTS[cast % len(SIM_CASTS)]
+            cast += 1
+            for mask in (0x01, 0x03, 0x07, 0x0F):
+                self._send([0x10, mask])
+                await asyncio.sleep(0.09)
+            steps = 140
+            prev = shape(0)
+            for i in range(1, steps + 1, self.PER_PACKET):
+                samples = []
+                for k in range(self.PER_PACKET):
+                    cur = shape(min(1.0, (i + k) / steps))
+                    heading_rate = -(cur[0] - prev[0]) / math.cos(self.elevation) / dt
+                    elevation_rate = (cur[1] - prev[1]) / dt
+                    samples.append(self._sample(heading_rate, elevation_rate))
+                    self.elevation += elevation_rate * dt
+                    self.heading += heading_rate * dt
+                    prev = cur
+                self._imu(samples)
+                await asyncio.sleep(self.TICK)
+            self._send([0x10, 0x00])
+            # Drift back to a comfortable pose.
+            back, turn = (0.15 - self.elevation) / 30, -self.heading / 30
+            for _ in range(30):
+                self._imu([self._sample(turn / dt, back / dt)])
+                self.elevation += back
+                self.heading += turn
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.15)
+            name = spell.encode()
+            self._send(bytes([0x24, 0, 0, len(name)]) + name)
+
+    async def write(self, data: bytes):
+        if not data:
+            return
+        op = data[0]
+        if op == 0x00:
+            self._send([0x00, 0, 3])  # firmware 0.3
+        elif op == 0x0E and len(data) > 1 and data[1] == 0x01:
+            self._send(bytes([0x0E, 0x01]) + struct.pack("<I", 90000000 + self.n))  # serial
+        elif op == 0x0E and len(data) > 1 and data[1] == 0x04:
+            kind = ["HN", "DF", "LY", "HR", "AV", "WS"][self.n % 6]
+            self._send(bytes([0x0E, 0x04]) + ("SIM%s%d" % (kind, self.n % 10)).encode())  # device id -> wand type
+        elif op == 0x30:
+            self.streaming = True
+        elif op == 0x31:
+            self.streaming = False
+        elif op == 0xDD and len(data) > 1:
+            self._send([0xDD, data[1], 7 if data[1] < 4 else 10])
+        elif op == 0xDC and len(data) > 2:
+            log.info("%s: grip threshold %d set to %d", self.name, data[1], data[2])
+        # Lights and buzzes (0x68 macros, 0x40, 0x42) have nowhere to show.
+
+    async def alive(self):
+        return self.connected
+
+    async def close(self):
+        self.connected = False
+
+
+# ---------- Real wands ----------
+
 async def on_detection(device, advertisement):
     name = advertisement.local_name or device.name or ""
-    if not name.startswith(NAME_PREFIX):
+    named = name.startswith(NAME_PREFIX)
+    if not named and SERVICE not in [u.lower() for u in (advertisement.service_uuids or [])]:
         return
+    if not named:
+        name = NAME_PREFIX + device.address.replace(":", "")[-4:]
     existing = wands.get(device.address)
     if existing is not None:
         # Still connecting, or up. A dead-but-registered link is retired by the
@@ -161,14 +358,14 @@ async def on_detection(device, advertisement):
         if existing.connected or existing.connecting:
             return
         wands.pop(device.address, None)
-    if len(wands) >= 16:
+    if len(wands) >= MAX_WANDS:
         return
-    link = WandLink(device.address, name)
+    link = WandLink(device, name)
     # Mark it before the task starts, or two adverts in one scan cycle would
     # schedule two connects to the same wand and wedge the link.
     link.connecting = True
     wands[device.address] = link
-    await broadcast({"type": "found", "id": device.address, "name": name})
+    broadcast({"type": "found", "id": device.address, "name": name})
     asyncio.ensure_future(link.connect())
 
 
@@ -179,14 +376,13 @@ async def watchdog():
     disconnect callback, and the scanner goes quiet after a long run. Both leave
     wands silently missing, so check in periodically.
     """
-    scanner = current_scanner
     ticks = 0
     while True:
         await asyncio.sleep(30)
         ticks += 1
         now = asyncio.get_event_loop().time()
         for address, link in list(wands.items()):
-            if not link.connected:
+            if not link.connected or isinstance(link, SimWand):
                 continue
             quiet = now - link.last_packet if link.last_packet else 999
             if quiet < 120:
@@ -196,42 +392,87 @@ async def watchdog():
             log.info("retiring stale link to %s", link.name)
             await link.close()
             wands.pop(address, None)
-            await broadcast({"type": "disconnected", "id": address})
+            broadcast({"type": "disconnected", "id": address})
+        scanner = current_scanner
         if ticks % 20 == 0 and scanner is not None:
             log.info("restarting scanner")
-            await scanner.stop()
-            await asyncio.sleep(1)
+            try:
+                await scanner.stop()
+                await asyncio.sleep(1)
+                await scanner.start()
+            except Exception as e:
+                log.warning("scanner restart failed: %s", e)
+        shed = sum(c.shed for c in clients)
+        if ticks % 10 == 0:
+            log.info("%d wand(s), %d app(s)%s", sum(1 for w in wands.values() if w.connected), len(clients),
+                     ", %d motion packets shed" % shed if shed else "")
+
+
+async def start_scanner():
+    """Start scanning, and keep trying: Bluetooth may be off or not up yet at login."""
+    global current_scanner
+    from bleak import BleakScanner
+
+    while True:
+        try:
+            scanner = BleakScanner(on_detection)
             await scanner.start()
+            current_scanner = scanner
+            log.info("scanning for %s* wands", NAME_PREFIX)
+            return
+        except Exception as e:
+            log.warning("cannot scan yet (%s); retrying in 10 s", e)
+            broadcast({"type": "status", "code": "relay-no-bluetooth",
+                       "text": "The relay host's Bluetooth is off"})
+            await asyncio.sleep(10)
 
 
 async def handler(ws):
-    clients.add(ws)
+    from websockets.exceptions import ConnectionClosed
+
+    client = Client(ws)
+    # The snapshot first, then join the broadcast list, with no await between:
+    # nothing can slip in ahead of hello or be missed after it.
+    held = [w for w in wands.values() if w.connected]
+    client.push(json.dumps({"type": "hello", "relay": VERSION, "wands": [w.address for w in held]}))
+    for link in held:
+        client.push(json.dumps({"type": "connected", "id": link.address, "name": link.name}))
+        if link.battery is not None:
+            client.push(json.dumps({"type": "battery", "id": link.address, "level": link.battery}))
+    clients.add(client)
+    pump = asyncio.ensure_future(client.pump())
     log.info("app connected (%d)", len(clients))
-    for link in list(wands.values()):
-        if link.connected:
-            await ws.send(json.dumps({"type": "connected", "id": link.address, "name": link.name}))
-            if link.battery is not None:
-                await ws.send(json.dumps({"type": "battery", "id": link.address, "level": link.battery}))
     try:
         async for raw in ws:
             try:
                 msg = json.loads(raw)
             except ValueError:
                 continue
+            kind = msg.get("type")
+            if kind == "ping":
+                client.push(json.dumps({"type": "pong", "t": msg.get("t")}))
+                continue
             link = wands.get(msg.get("id"))
-            if msg.get("type") == "write" and link is not None:
-                await link.write(bytes.fromhex(msg.get("hex", "")))
-            elif msg.get("type") == "disconnect" and link is not None:
+            if link is None:
+                continue
+            if kind == "write":
+                try:
+                    await link.write(bytes.fromhex(msg.get("hex", "")))
+                except ValueError:
+                    pass
+            elif kind == "disconnect":
                 await link.close()
                 wands.pop(msg.get("id"), None)
+                broadcast({"type": "disconnected", "id": msg.get("id")})
     except ConnectionClosed:
         pass  # the app was force-stopped or dropped off the network
     finally:
-        clients.discard(ws)
+        clients.discard(client)
+        pump.cancel()
         log.info("app disconnected (%d)", len(clients))
 
 
-async def main(port):
+async def main(port, simulate, ble):
     from websockets.asyncio.server import serve
 
     # A plain HTTP GET at the socket is not a bug worth a traceback.
@@ -240,24 +481,30 @@ async def main(port):
     async def ws_handler(ws, *_):
         await handler(ws)
 
-    async with serve(ws_handler, "0.0.0.0", port):
-        log.info("relay listening on ws://0.0.0.0:%d", port)
-        global current_scanner
-        current_scanner = BleakScanner(on_detection)
-        await current_scanner.start()
-        log.info("scanning for %s* wands", NAME_PREFIX)
+    # ping_interval: the library's own keepalive also reaps apps that vanished.
+    async with serve(ws_handler, "0.0.0.0", port, ping_interval=20, ping_timeout=20):
+        log.info("relay %s listening on ws://0.0.0.0:%d", VERSION, port)
+        for n in range(simulate):
+            sim = SimWand(n + 1)
+            wands[sim.address] = sim
+            sim.task = asyncio.ensure_future(sim.run())
+        if ble:
+            asyncio.ensure_future(start_scanner())
         asyncio.ensure_future(watchdog())
         await asyncio.Future()  # run until killed
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--port", type=int, default=8770)
+    ap.add_argument("--simulate", type=int, default=0, metavar="N",
+                    help="add N pretend wands that move and cast, for testing without hardware")
+    ap.add_argument("--no-ble", action="store_true", help="do not use Bluetooth at all (with --simulate)")
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args()
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
     try:
-        asyncio.run(main(args.port))
+        asyncio.run(main(args.port, max(0, min(args.simulate, MAX_WANDS)), not args.no_ble))
     except KeyboardInterrupt:
         pass

@@ -10,8 +10,9 @@ import { NativeWand, bridge, hexToBytes, nativeTransport, nullTransport } from '
 import { startRelay } from './relay.js';
 import { MotionTracker } from './tracker.js';
 import { eulerOf } from './orientation.js';
-import { Macro, LED } from './wand.js';
+import { Macro, LED, BUTTON_SENSITIVITY } from './wand.js';
 import { startDemo } from './demo.js';
+import { startSpellbook, shapeFor, renderShape } from './spellbook.js';
 
 const $ = (s) => document.querySelector(s);
 const hex6 = (n) => n.toString(16).padStart(6, '0');
@@ -20,9 +21,16 @@ const stage = new Stage($('#stage'));
 const players = new Map(); // id -> Player
 const departing = new Set(); // players whose avatar is still animating out
 const connecting = new Map(); // id -> name, found but not ready yet
-let problem = null; // a native status that needs the viewer's attention
+// What each source of wands (this device's Bluetooth, the relay) last said was
+// wrong with it. A source that is working clears its own entry.
+const trouble = new Map();
 let wandTransport = nativeTransport; // replaced by the relay when one is configured
-const relayUrl = new URLSearchParams(location.search).get('relay'); // ws://host:port, or null
+const params = new URLSearchParams(location.search);
+const relayUrl = params.get('relay'); // ws://host:port (or several, comma-separated), or null
+// Grip sensitivity to write to every wand, e.g. ?grip=7/10 (what the official
+// app writes). Off by default: a wand whose grip already works is left alone.
+const gripPreset = BUTTON_SENSITIVITY[params.get('grip')] ? params.get('grip') : null;
+const spellbook = startSpellbook($('#spellbook'));
 
 // Lights and buzz answered on the wand itself, from web-wand.
 const EFFECTS = {
@@ -62,16 +70,21 @@ class Player {
     this.battery = null;
     this.restartingImu = false;
     this.banners = new Set();
+    this.grip = 0; // bit per grip button held
+    this.thresholds = null; // grip sensitivity as read back from the wand
+    this.spells = 0;
+    this.lastSpell = null;
 
     this.tag = document.createElement('div');
     this.tag.className = 'tag';
     this.tag.style.setProperty('--trim', '#' + hex6(this.design.trim));
-    this.tag.innerHTML = '<div class="tag-name"></div><div class="tag-sub"></div>';
+    this.tag.innerHTML = '<div class="tag-name"></div><div class="tag-sub"></div><div class="tag-grip"><i></i><i></i><i></i><i></i></div>';
     this.tag.querySelector('.tag-name').textContent = this.design.name;
     $('#tags').append(this.tag);
 
     wand.addEventListener('imu', (e) => this.tracker.push(e.detail.samples));
-    wand.addEventListener('buttons', (e) => { this.avatar.casting = e.detail.all; });
+    wand.addEventListener('buttons', (e) => this.onButtons(e.detail));
+    wand.addEventListener('thresholds', (e) => { this.thresholds = e.detail.values; });
     wand.addEventListener('spell', (e) => this.onSpell(e.detail.name));
     wand.addEventListener('battery', (e) => { this.battery = e.detail; this.renderTag(); });
     wand.addEventListener('info', (e) => { this.info = e.detail; this.renderTag(); dropDuplicate(this); });
@@ -93,9 +106,22 @@ class Player {
     try {
       await this.wand.runMacro(raise.delay(1200).clear());
       await this.wand.startImu();
+      // Casting needs the grip: write the sensitivity if one was asked for,
+      // otherwise just read it back so telemetry can show what the wand uses.
+      if (gripPreset) await this.wand.setButtonSensitivity(gripPreset);
+      else await this.wand.readButtonThresholds();
     } catch (err) {
       console.log(`greet failed for ${this.design.name}: ${err}`);
     }
+  }
+
+  /** Show the grip on the name tag, so a caster can see the wand felt their fingers. */
+  onButtons({ mask, all }) {
+    this.grip = mask & 0x0f;
+    this.avatar.casting = all;
+    this.tag.classList.toggle('gripping', this.grip !== 0);
+    this.tag.classList.toggle('casting', all);
+    this.tag.querySelectorAll('.tag-grip i').forEach((dot, i) => dot.classList.toggle('on', Boolean(this.grip & (1 << i))));
   }
 
   renderTag() {
@@ -109,8 +135,11 @@ class Player {
   }
 
   onSpell(name) {
+    this.spells++;
+    this.lastSpell = name;
     stage.spell(this.avatar, name);
     showBanner(this, name);
+    spellbook.cast(name, this.design.name);
     if (!this.demo) this.wand.runMacro((EFFECTS[name.toLowerCase()] || DEFAULT_EFFECT)()).catch(() => {});
   }
 
@@ -162,7 +191,9 @@ function showBanner(player, name) {
   const el = document.createElement('div');
   el.className = 'banner';
   el.style.setProperty('--trim', '#' + hex6(player.design.trim));
-  el.textContent = name.replace(/\b\w/g, (c) => c.toUpperCase()) + '!';
+  const shape = shapeFor(name);
+  if (shape) el.append(renderShape(shape));
+  el.append(name.replace(/\b\w/g, (c) => c.toUpperCase()) + '!');
   $('#banners').append(el);
   player.banners.add(el);
   player.placeBanners();
@@ -185,7 +216,8 @@ function renderStatus() {
   const n = players.size;
   const main = $('#status-main');
   const sub = $('#status-sub');
-  if (problem) {
+  const problem = trouble.size ? [...trouble.values()][0] : null;
+  if (problem && n === 0) {
     main.textContent = problem;
     sub.textContent = '';
   } else if (n === 0) {
@@ -195,7 +227,7 @@ function renderStatus() {
     main.textContent = `${n} ${n === 1 ? 'wand' : 'wands'} in the circle`;
     sub.textContent = connecting.size
       ? `Summoning ${[...connecting.values()].join(', ')}…`
-      : 'Wake another wand to join  ·  Heading drift is corrected automatically';
+      : problem || 'Hold all four grip buttons and draw to cast  ·  Wake another wand to join';
   }
   document.body.classList.toggle('empty', n === 0);
   // Past a handful of characters the name tags would cover the whole screen.
@@ -242,13 +274,23 @@ function removeWand(id) {
   const p = players.get(id);
   if (!p) return;
   players.delete(id);
+  stats.delete(id);
   p.wand.lost();
   p.leave();
 }
 
+/** Status codes that mean a wand source is doing its job. */
+const WORKING = new Set(['scanning', 'relay', 'known-wand']);
+
 const handlers = {
   status(ev) {
-    problem = (ev.code === 'scanning' || ev.code === 'relay') ? null : ev.text;
+    if (ev.code === 'wake-wand') {
+      toast(ev.text); // a wand dozed off: worth a mention, not a standing problem
+      return;
+    }
+    const source = String(ev.code).startsWith('relay') ? 'relay' : 'native';
+    if (WORKING.has(ev.code)) trouble.delete(source);
+    else trouble.set(source, ev.text);
     renderStatus();
   },
   found(ev) {
@@ -310,7 +352,7 @@ function addDemo() {
 
 /** Demo wizards exist for the desktop preview and for explicit ?demo, nothing else. */
 function demosAllowed() {
-  if (new URLSearchParams(location.search).has('demo')) return true;
+  if (params.has('demo')) return true;
   return !bridge && !relayUrl;
 }
 
@@ -372,24 +414,35 @@ const telemetry = $('#telemetry');
 
 function setTelemetry(on) {
   telemetry.hidden = on === undefined ? !telemetry.hidden : !on;
+  document.body.classList.toggle('telemetry', !telemetry.hidden); // the spellbook makes room
   if (telemetry.hidden) return;
   refreshTelemetry();
 }
 
 const deg = (rad) => `${(rad * 180 / Math.PI).toFixed(0)}°`;
 
+function formatUptime(ms) {
+  const m = Math.floor(ms / 60_000);
+  return m < 60 ? `${m} min` : m < 2880 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${Math.floor(m / 1440)} days`;
+}
+
 function refreshTelemetry() {
   if (telemetry.hidden) return;
   const now = performance.now();
   const rows = [];
 
-  const linkName = relayUrl ? relayUrl.replace(/^wss?:\/\//, '') : bridge ? 'native BLE' : 'desktop preview';
+  const linkName = relayUrl ? 'relay' : bridge ? 'native BLE' : 'desktop preview';
   const relay = window.__relayStats;
   const linkState = relayUrl
     ? (relay?.connected ? '<span class="ok">up</span>' : '<span class="warn">down</span>')
     : (bridge ? '<span class="ok">up</span>' : '<span class="dim">—</span>');
   rows.push(`link    <span class="dim">${linkName}</span> ${linkState}`);
-  if (relayUrl && relay) rows.push(`relay   ${relay.messages} msgs${relay.lastAt ? ` · ${((now - relay.lastAt) / 1000).toFixed(1)}s ago` : ''}`);
+  if (relayUrl && relay) {
+    rows.push(`relay   <span class="dim">${relay.url.replace(/^wss?:\/\//, '')}</span> ${relay.messages} msgs`
+      + `${relay.lastAt ? ` · ${((now - relay.lastAt) / 1000).toFixed(1)}s ago` : ''}`
+      + `${relay.rttMs === null ? '' : ` · ${relay.rttMs} ms`} · ${relay.drops} drop${relay.drops === 1 ? '' : 's'}`);
+  }
+  rows.push(`up      ${formatUptime(now)}${gripPreset ? ` · grip ${gripPreset}` : ''}`);
   rows.push(`scene   ${players.size} wand${players.size === 1 ? '' : 's'} · ${fps} fps`);
 
   for (const [id, p] of players) {
@@ -427,10 +480,18 @@ function refreshTelemetry() {
       ? [...s.kinds.entries()].sort((a, b) => b[1] - a[1]).slice(0, 4).map(([k, n]) => `0x${k}×${n}`).join(' ')
       : '—';
 
+    const dots = [0, 1, 2, 3].map((i) => (p.grip & (1 << i) ? '●' : '○')).join('');
+    const th = p.thresholds;
+    const sens = th && th.some((v) => v !== null)
+      ? [0, 1, 2, 3].map((i) => `${th[i] ?? '?'}/${th[i + 4] ?? '?'}`).join(' ')
+      : '—';
+    const cast = p.spells ? `${p.spells} cast · last ${p.lastSpell}` : 'no spells yet';
+
     rows.push(`<div class="wand"><span class="name">${name}</span> <span class="dim">${id}</span>
 <span>${rate} · ${s ? s.bps : 0} B/s · last ${age} · batt ${batt}</span>
 <span class="dim">${meta}</span>
-<span class="dim">${tilt} · ${kinds}</span></div>`);
+<span class="dim">${tilt} · ${kinds}</span>
+<span>grip ${dots} <span class="dim">sens ${sens}</span> · ${cast}</span></div>`);
   }
 
   $('#telemetry-body').innerHTML = rows.join('\n');
@@ -446,7 +507,7 @@ setInterval(() => {
   frames = 0;
   refreshTelemetry();
 }, 1000);
-if (new URLSearchParams(location.search).has('telemetry')) setTelemetry(true);
+if (params.has('telemetry')) setTelemetry(true);
 
 // ---------- Run ----------
 
@@ -465,16 +526,38 @@ window.wandCircle = { stage, players };
 
 renderStatus();
 // ?demowands=N stands in N demo wizards, handy for checking the layout of a crowd.
-const extraDemos = Number(new URLSearchParams(location.search).get('demowands') || 0);
+const extraDemos = Number(params.get('demowands') || 0);
 if (extraDemos > 0) for (let i = 0; i < Math.min(extraDemos, 24); i++) setTimeout(addDemo, i * 150);
+if (bridge) $('#version').textContent = `v${bridge.version()}`;
 if (relayUrl) {
   // Wands are reached through a relay host; this device's own radio is left alone.
-  if (bridge) $('#version').textContent = `v${bridge.version()}`;
-  wandTransport = startRelay(relayUrl);
-} else if (bridge) {
-  $('#version').textContent = `v${bridge.version()}`;
-  bridge.ready();
-} else {
-  // No Android bridge: a desktop preview. Show demo wands unless asked not to.
-  if (!new URLSearchParams(location.search).has('nodemo')) toggleDemo();
+  wandTransport = startRelay(relayUrl, (ev) => handlers[ev.type]?.(ev));
 }
+// Always tell the native side the page is up: besides starting Bluetooth (which
+// it skips by itself when a relay is set) this is what lets remote keys through.
+if (bridge) bridge.ready();
+else if (!relayUrl && !params.has('nodemo')) toggleDemo(); // a desktop preview: show demo wands
+
+// ---------- Staying up ----------
+
+// The page is left running for weeks. Two things can quietly wear it down: a
+// lost WebGL context (the GPU process restarting leaves a black canvas), and
+// whatever slow leak a browser accumulates. A reload cures both, and with no
+// wand in the circle nobody sees it happen.
+const REFRESH_AFTER_MS = 12 * 3600_000;
+const QUIET_MS = 10 * 60_000;
+let emptySince = performance.now();
+$('#stage').addEventListener('webglcontextlost', (e) => {
+  e.preventDefault();
+  console.log('WebGL context lost: reloading');
+  setTimeout(() => location.reload(), 1500);
+});
+setInterval(() => {
+  const now = performance.now();
+  if (players.size) {
+    emptySince = 0;
+    return;
+  }
+  if (!emptySince) emptySince = now;
+  if (now > REFRESH_AFTER_MS && now - emptySince > QUIET_MS) location.reload();
+}, 60_000);
