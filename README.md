@@ -4,12 +4,13 @@ An Android TV app for **Harry Potter: Magic Caster Wands**. Leave it open and ev
 
 - **Automatic.** The app scans all the time. Wake a wand (a flick or a squeeze of the grip) and it joins the circle in a swirl of sparks. When a wand sleeps or leaves, its avatar vanishes. It handles up to 16 wands, and the lineup re-frames itself for any number: up to a handful stand in a shallow arc, past that the arc widens into a circle and the camera pulls back.
 - **An avatar per wand.** Each wizard or witch is built procedurally: robe, trim, pointed hat, beard or long hair, and a name like *Morwenna Starweaver*. The look comes from the wand's name, so the same wand always gets the same character, and a name already in the circle re-rolls so two wands are never the same person. On joining, the wand buzzes and lights up in its avatar's colour, so everyone can tell which avatar is theirs.
-- **Motion.** The wand's gyro and accelerometer are fused with web-wand's Mahony filter, which also learns the sensor's axis alignment. Each avatar mirrors its wand: point at the screen and the avatar points out, with a slight turn to the side so the wand reads side-on. Two-bone IK moves the arm, and the head and body follow the wand. Characters face the viewer wherever they stand in the arc, and the body swings round with its own wand, so swinging across the room turns the wizard, not just their arm.
-- **Spells.** When the wand recognises a spell, the avatar casts it: Lumos lights the tip, Incendio throws fire, Aguamenti a water arc, Protego a shield bubble, levitation spells lift the caster, and so on. Unknown spells burst in a colour of their own. The wand answers with web-wand's light-and-buzz effects. Holding all four grip buttons leaves a glowing trail from the tip.
-- **A spellbook.** To cast, hold all four grip buttons, draw the spell's shape and let go. A card in the corner keeps showing a shape to try (web-wand's 64 gestures, drawn stroke by stroke), and a spell that is cast shows the shape it was, next to its name. Each name tag shows the grip as four dots, which turn gold when the wand is listening, so a caster can tell a missed spell from a grip the wand never felt.
+- **Motion.** The wand's gyro and accelerometer are fused with web-wand's Mahony filter. How the sensor sits in the wand is a measured constant (the tip is the sensor's −x), not something guessed while people play. Each avatar mirrors its wand: point at the screen and the avatar points out, with a slight turn to the side so the wand reads side-on. Two-bone IK moves the arm, and the head and body follow the wand. Characters face the viewer wherever they stand in the arc, and the body swings round with its own wand, so swinging across the room turns the wizard, not just their arm.
+- **Spells, cast by drawing.** Draw a spell's shape in the air and stop: the avatar casts it. Lumos lights the tip, Incendio throws fire, Aguamenti a water arc, Protego a shield bubble, levitation spells lift the caster, and so on; unknown spells burst in a colour of their own, and the wand answers with web-wand's light-and-buzz effects. The app recognises the drawing itself, from the path the tip traced, so no grip is needed. (The wand's own recogniser only listens while all four grip pads are held, which small hands rarely manage: in a four-minute recording of children playing, it recognised nothing.) The matcher forgives size, tilt, squashing, a wind-up before the shape and an overshoot after it.
+- **Made for children.** A big card shows one spell to try: its shape, a gold dot where to start, a spark running along the line to show the direction, and a few words ("Draw a mountain"). The caster's own drawing appears over the shape in their wizard's colour as they make it, and the wand tip leaves a line of light in the scene. Getting the spell on the card earns a star and a fanfare and turns the card to the next one, in an order that climbs from a swipe to shapes with two parts. A child who keeps waving without stopping still gets the card's spell the moment its shape appears. A near miss gets one hint ("Bigger!", "Start at the dot").
+- **It talks.** Every instruction and hint is also spoken, through the device's own text-to-speech, and there are chimes for a spell, a win and a near miss, because the youngest casters cannot read the screen. Saying a spell's name turns the card to that spell and says how to draw it, wherever something is listening (see [Voice](#voice)).
 - **Always on.** Used as a display rather than an app somebody opens (a Portal, a tablet on a stand), it starts itself after a reboot, can be screen-pinned, recovers by itself if the page's renderer or the graphics context is lost, and quietly reloads itself now and then while the circle is empty.
 
-**Remote:** **OK** re-centres every wand (point them at the screen first, since there's no compass). You rarely need it: heading drift is corrected automatically whenever a wand rests. **Menu** summons or dismisses three demo wizards, for trying it without wands. On a touchscreen, tap to re-centre; tap the version label to show a live telemetry panel.
+**Remote:** **OK** re-centres every wand (point them at the screen first, since there's no compass). You rarely need it: heading drift is corrected automatically whenever a wand rests. **Left** and **Right** turn the practice card to the previous or next spell. **Menu** summons or dismisses three demo wizards, for trying it without wands. On a touchscreen, tap to re-centre; tap the version label to show a live telemetry panel.
 
 ## Install on the TV
 
@@ -30,14 +31,17 @@ On first launch, allow the Bluetooth ("Nearby devices") permission. The wands mu
 
 ## Install on a Meta Portal (or any device that cannot scan)
 
-A Portal ("aloha", Android 9) runs a Bluetooth stack with its BLE scanner turned off: every
-`startScan` fails with `SCAN_FAILED_INTERNAL_ERROR`, the Settings app can never discover a BLE
-accessory, and the wand advertises on a rotating *random* address that Android 9 has no API to
-address. So no app on the Portal can reach a wand directly — root doesn't help, `adbd` won't even
-run as root on a production build.
+A Portal ("aloha", Android 9) gives third-party apps no Bluetooth LE at all. Every `startScan`
+fails with `SCAN_FAILED_INTERNAL_ERROR`, the Settings app can never discover a BLE accessory, and
+`connectGatt` returns null even for a wand whose address is already known (tried as a direct and
+as a background connection). So no app on the Portal can reach a wand directly — root doesn't
+help, `adbd` won't even run as root on a production build.
 
 (Classic discovery, `startDiscovery()`, is no way round it either: on a Portal+ it runs, but twenty
 rounds of it reported only BR/EDR devices and never an LE one.)
+
+The relay is only a pipe for the radio: spell recognition, the practice card and the voice all run
+in the app on the Portal.
 
 `relay/wand_relay.py` bridges it. Run the relay on any machine that can see the wand (this works
 with bleak on Windows, macOS and Linux); it keeps the BLE link and forwards packets as JSON over a
@@ -96,17 +100,38 @@ Settings are passed as launch extras and remembered:
 | `--ez live true` | An always-on display: start at boot, show over the lock screen, keep the wands when another app comes in front. On by default except on a TV. |
 | `--ez pin true` | Screen-pin the app. Without device-owner rights the system may ask to confirm; `adb shell am task lock <task>` (what `portal_live.py` does) pins without asking. |
 | `--ei return 120` | Come back to the front 120 seconds after leaving it, with no computer attached. Off by default, because the app cannot tell an idle home screen from a call. |
-| `--es query "grip=7/10"` | Extra page parameters. `grip=7/10` writes the grip sensitivity the official app uses to every wand: try it if a wand's grip dots never light. `none` clears them. |
+| `--es query "ease=normal"` | Extra page parameters, joined with `&`; `none` clears them. `ease=easy` (the default), `normal` or `strict` sets how forgiving casting is. `voice=off` and `sound=off` silence the speech and the chimes. `grip=7/10` writes the grip sensitivity the official app uses to every wand, for the wand's own spell detection. `tip=+x` overrides which end of the sensor's axis is the tip, if a wand's avatar ever points backwards. |
+
+## Voice
+
+The app speaks through Android's text-to-speech (`Voice.java`); a Portal has an engine built in. It
+only talks while a real wand is in the circle.
+
+Listening for spell words is half built. The page knows what to do with words it is given: it
+matches them to a spell by sound, since recognisers return things like "loo moss" and "expel your
+arm us", then turns the card to that spell and says how to draw it ("next" and "back" turn the
+card too). What is missing is something to do the hearing on the device:
+
+- A Portal has no speech recognition service for apps, and its camera/microphone privacy switch
+  silences the microphone for every app while it is on.
+- In a desktop browser, `?listen` uses the browser's recogniser (which sends audio to the browser
+  maker), for trying it out.
+- Anything else can deliver words as a `{ "type": "heard", "text": "..." }` event, or call
+  `window.wandCircle.heard("lumos")`.
 
 ## Debugging
 
 - **Telemetry panel:** tap the version label, press **T**, or launch with `--ez telemetry true`.
   Per wand: address, packets/s, bytes/s, age of the last packet, battery, type, firmware, serial,
-  tilt/yaw/roll, a breakdown of packet kinds, the grip buttons held and their sensitivity, and the
-  spells cast. Plus the relay's address, message count, round-trip time and drops, uptime and scene FPS.
+  tilt/yaw/roll, a breakdown of packet kinds, the grip pads touched and their sensitivity, the
+  spells cast, how fast the tip is moving, and what the last drawing was taken for and how well it
+  scored. Plus the relay's address, message count, round-trip time and drops, uptime, scene FPS,
+  and the casting settings in force.
 - **Pretend wands:** `python relay/wand_relay.py --simulate 2 --no-ble` serves two wands that are
   not there. They speak the real packet format (motion, grip, a spell every few seconds, answers to
   commands), so the relay, the app and the scene can be tested end to end with no hardware.
+- **Demo wizards** (desktop preview, or **Menu**) draw whatever spell is on the card as raw motion
+  packets, so what casts their spells is the app's own recogniser, end to end.
 - **Crowd preview:** `?demowands=N` stands in N demo wizards, so you can check the layout without N
   wands. In the app: `--es query "demowands=10"`.
 - **WebView console:** `adb logcat -s WandConsole` (the page's `console.log` reaches logcat).
@@ -125,7 +150,7 @@ The scene is a plain static web page in `app/src/main/assets/www`, so you can wo
 python -m http.server 8000 --directory app/src/main/assets/www
 ```
 
-Open http://localhost:8000. Without the Android bridge it starts three demo wands (`?nodemo` turns them off). **Enter** re-centres and **M** toggles demos. In the app, `window.wandCircle` exposes the stage and players, and the WebView can be debugged with `chrome://inspect` over adb.
+Open http://localhost:8000. Without the Android bridge it starts three demo wands (`?nodemo` turns them off). **Enter** re-centres, **M** toggles demos, and the arrow keys turn the practice card. In the app, `window.wandCircle` exposes the stage, the players and the practice card, and the WebView can be debugged with `chrome://inspect` over adb.
 
 ## How it works
 
@@ -137,11 +162,13 @@ Android WebView has no Web Bluetooth, so the app splits in two:
 | Bridge | `www/native-wand.js` | `NativeWand` extends web-wand's `MagicCasterWand` with the native link as its transport. Packet parsing, macros and IMU start/retry are reused unchanged. |
 | Relay | `relay/wand_relay.py`, `www/relay.js` | For devices that cannot reach a wand themselves: the relay host keeps the BLE link and the page speaks the same event JSON over a WebSocket, so nothing above the transport changes. |
 | Always on | `BootReceiver.java`, `relay/portal_live.py` | Starts the app after a reboot; from the relay machine, keeps the relay running, the port forwarded and the app in front and pinned. |
-| Spellbook | `www/spellbook.js`, `www/spell-shapes.js` | The gesture for each spell, drawn stroke by stroke: one to try in the corner, and the one just cast. |
-| Motion | `www/tracker.js`, `www/orientation.js` | Per-wand fusion and alignment learning, as in web-wand's Motion card. |
+| Casting | `www/caster.js`, `www/spellmatch.js` | Cuts a wand's motion into drawings (it starts when the tip moves and ends when it stops), flattens each onto the plane the caster drew it on, and matches it against the 64 spell shapes: resampled, scaled, turned within a limit, compared by dynamic time warping. Also checks a wand that is still moving for the card's spell. |
+| Practice card | `www/lessons.js`, `www/spell-shapes.js` | The spell to try, the lesson order, the caster's ink over the shape, and the hints. |
+| Voice | `Voice.java`, `www/voice.js`, `www/sounds.js` | Spoken instructions through the device's text-to-speech, matching heard words to spells, and synthesised chimes. |
+| Motion | `www/tracker.js`, `www/orientation.js` | Per-wand fusion with web-wand's Mahony filter, a fixed sensor alignment, and re-centring. |
 | Scene | `www/stage.js`, `www/avatar.js`, `www/app.js` | three.js stone circle, avatars, IK, particle spells, HUD. |
 
-`wand.js`, `orientation.js`, `demo.js` and `spell-shapes.js` are copied from web-wand (commit `8710e12`). three.js r160 is vendored, so the app runs offline.
+`wand.js` and `spell-shapes.js` are copied from web-wand (commit `8710e12`); `orientation.js` and `demo.js` started there and have since changed. three.js r160 is vendored, so the app runs offline.
 
 ## Credits
 

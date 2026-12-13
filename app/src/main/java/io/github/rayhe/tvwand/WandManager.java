@@ -95,17 +95,27 @@ final class WandManager {
     private boolean receiverRegistered;
 
     /**
-     * Wands to reach by address when the scanner is dead. The Meta Portal's
-     * Bluetooth stack cannot scan at all (every startScan fails
-     * SCAN_FAILED_INTERNAL_ERROR), but a direct connect still works, so a wand
-     * whose address is known can be connected without ever discovering it.
+     * Wands to reach by address where scanning does not work (some Android TV
+     * boxes scan badly or not at all).
+     *
+     * This does not rescue a Meta Portal: there every startScan fails
+     * SCAN_FAILED_INTERNAL_ERROR and connectGatt returns null as well, for a
+     * known address and for both kinds of connection. The Portal gives
+     * third-party apps no Bluetooth LE at all, so it needs the relay.
+     *
+     * These use a background connection (autoConnect), for two reasons. It
+     * waits for as long as it takes for the wand to wake up, where a direct
+     * connect gives up after a few seconds. And for an address the stack has
+     * never seen in a scan, a direct connect assumes a public address and never
+     * reaches a wand (they use static random ones), while a background
+     * connection takes the address type from the address itself.
      */
     private final Set<String> known = new LinkedHashSet<>();
 
     private static final String PREFS = MainActivity.PREFS;
     private static final String PREF_KNOWN = "knownWands";
     private static final long KNOWN_PUMP_MS = 10_000;
-    private static final long KNOWN_RETRY_MS = 20_000;
+    private static final long KNOWN_RETRY_MS = 2_000;
 
     WandManager(Context ctx, Listener listener) {
         this.ctx = ctx.getApplicationContext();
@@ -126,9 +136,9 @@ final class WandManager {
         }
         if (known.add(id)) {
             ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                    .putStringSet(PREF_KNOWN, known).apply();
+                    .putStringSet(PREF_KNOWN, new LinkedHashSet<>(known)).apply(); // a copy: prefs keep the instance
         }
-        listener.onStatus("known-wand", "Connecting to " + id);
+        listener.onStatus("known-wand", "Waiting for wand " + id);
         if (running) pumpKnown();
     }
 
@@ -173,16 +183,16 @@ final class WandManager {
     }
 
     /**
-     * Try each remembered wand in turn. One connection is opened at a time, for
-     * the same reason scanning connects one at a time, and a wand that is asleep
-     * simply fails and is retried on a later pass.
+     * Keep a background connection pending for every remembered wand that is
+     * not connected. They do not queue behind one another: the controller
+     * holds them all and connects whichever wand advertises.
      */
     private void pumpKnown() {
         main.removeCallbacks(knownPump);
         if (!running || !adapter.isEnabled()) return;
         main.postDelayed(knownPump, KNOWN_PUMP_MS);
-        if (connecting != null || wands.size() >= MAX_WANDS) return;
         for (String id : known) {
+            if (wands.size() >= MAX_WANDS) return;
             if (wands.containsKey(id)) continue;
             Long after = retryAfter.get(id);
             if (after != null && SystemClock.elapsedRealtime() < after) continue;
@@ -192,14 +202,10 @@ final class WandManager {
             } catch (IllegalArgumentException e) {
                 continue;
             }
-            Wand w = new Wand(device, NAME_PREFIX + id.replace(":", "").substring(6), KNOWN_RETRY_MS);
-            Log.i(TAG, "probe: known connect " + id);
+            Wand w = new Wand(device, NAME_PREFIX + id.replace(":", "").substring(8), KNOWN_RETRY_MS, true);
+            Log.i(TAG, "probe: waiting for known wand " + id);
             wands.put(id, w);
-            listener.onStatus("known-wand", "Connecting to " + id);
-            listener.onFound(w.id, w.name);
-            connectQueue.add(w);
-            pumpConnections();
-            return;
+            w.connect();
         }
     }
 
@@ -393,6 +399,8 @@ final class WandManager {
         BluetoothGattCharacteristic command;
         int writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT;
         long retryMs = RETRY_COOLDOWN_MS;
+        final boolean background; // a known wand, connected whenever it turns up
+        boolean announced; // the page has been told about this wand
         boolean ready;
         boolean closed;
 
@@ -405,20 +413,27 @@ final class WandManager {
         private final Runnable connectTimeout = this::drop;
 
         Wand(BluetoothDevice device, String name) {
-            this(device, name, RETRY_COOLDOWN_MS);
+            this(device, name, RETRY_COOLDOWN_MS, false);
         }
 
-        Wand(BluetoothDevice device, String name, long retryMs) {
+        Wand(BluetoothDevice device, String name, long retryMs, boolean background) {
             this.device = device;
             this.id = device.getAddress();
             this.name = name;
             this.retryMs = retryMs;
+            this.background = background;
+            this.announced = !background; // a scanned wand was announced when it was heard
         }
 
         void connect() {
-            main.postDelayed(connectTimeout, CONNECT_TIMEOUT_MS);
-            gatt = device.connectGatt(ctx, false, this, BluetoothDevice.TRANSPORT_LE);
-            if (gatt == null) drop();
+            // A background connection has no deadline: it is how a sleeping wand is waited for.
+            if (!background) main.postDelayed(connectTimeout, CONNECT_TIMEOUT_MS);
+            gatt = device.connectGatt(ctx, background, this, BluetoothDevice.TRANSPORT_LE);
+            if (gatt == null) {
+                // The stack refused outright. On a Meta Portal this is every attempt.
+                Log.i(TAG, "connect: no GATT for " + id + " (this device will not let the app use Bluetooth LE)");
+                drop();
+            }
         }
 
         /** Close the link and forget this wand; the scanner will find it again when it advertises. */
@@ -438,7 +453,7 @@ final class WandManager {
             wands.remove(id);
             connectQueue.remove(this);
             retryAfter.put(id, SystemClock.elapsedRealtime() + retryMs);
-            listener.onDisconnected(id);
+            if (announced) listener.onDisconnected(id);
             if (wasConnecting) {
                 connecting = null;
                 pumpConnections();
@@ -557,6 +572,11 @@ final class WandManager {
             main.post(() -> {
                 if (closed) return;
                 if (status == BluetoothGatt.GATT_SUCCESS && newState == BluetoothProfile.STATE_CONNECTED) {
+                    if (!announced) {
+                        announced = true;
+                        listener.onFound(id, name);
+                        main.postDelayed(connectTimeout, CONNECT_TIMEOUT_MS); // for the setup that follows
+                    }
                     enqueue(() -> gatt.discoverServices());
                 } else {
                     drop();

@@ -42,7 +42,8 @@ import java.util.List;
  * native Bluetooth stack, since Android WebView has no Web Bluetooth.
  *
  * Native -> page: batched events delivered to window.tvwand.onNative([...]).
- * Page -> native: the TvWandNative JavaScript interface.
+ * Page -> native: the TvWandNative JavaScript interface (wand writes, and
+ * speech: the page's spoken hints go through the device's text-to-speech).
  *
  * Settings arrive as launch extras and are remembered, so a relaunch from the
  * home screen, after a reboot or by BootReceiver behaves the same way:
@@ -73,6 +74,7 @@ public final class MainActivity extends Activity implements WandManager.Listener
 
     private WebView web;
     private WandManager wands;
+    private Voice voice;
     private boolean pageReady;
     private boolean permitted;
     private String relay; // ws://host:port when wands come from a relay host
@@ -95,6 +97,7 @@ public final class MainActivity extends Activity implements WandManager.Listener
 
         WebView.setWebContentsDebuggingEnabled(true); // chrome://inspect over adb
         wands = new WandManager(this, this);
+        voice = new Voice(this);
         applyFlags(getIntent());
         applyWandExtras(getIntent());
         if (live) showOverLockScreen();
@@ -352,6 +355,7 @@ public final class MainActivity extends Activity implements WandManager.Listener
     @Override
     protected void onDestroy() {
         wands.stop();
+        voice.shutdown();
         web.destroy();
         super.onDestroy();
     }
@@ -491,6 +495,12 @@ public final class MainActivity extends Activity implements WandManager.Listener
         @JavascriptInterface
         public void disconnect(String id) {
             runOnUiThread(() -> wands.disconnect(id));
+        }
+
+        /** Say something aloud; `interrupt` cuts off what is being said. */
+        @JavascriptInterface
+        public void speak(String text, boolean interrupt) {
+            runOnUiThread(() -> voice.say(text, interrupt));
         }
 
         @JavascriptInterface

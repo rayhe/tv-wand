@@ -6,6 +6,8 @@
   --gold: #e2b75d;
   --panel: rgba(16, 10, 34, 0.62);
   --serif: Georgia, 'Noto Serif', 'Droid Serif', serif;
+  /* Instructions are for people who are still learning to read: big, plain letters. */
+  --plain: 'Nunito', 'Trebuchet MS', Roboto, 'Noto Sans', 'Segoe UI', system-ui, sans-serif;
 }
 
 * { box-sizing: border-box; }
@@ -33,11 +35,12 @@ html, body {
   top: 5vh;
   left: 5vw;
   pointer-events: none;
+  z-index: 2;
 }
 
 #title h1 {
   margin: 0;
-  font-size: 4.2vh;
+  font-size: 3.4vh;
   font-weight: normal;
   letter-spacing: 0.35em;
   text-transform: uppercase;
@@ -48,20 +51,21 @@ html, body {
 #status {
   position: fixed;
   left: 50%;
-  bottom: 5vh;
+  bottom: 4vh;
   transform: translateX(-50%);
   max-width: 90vw;
-  padding: 1.4vh 3vh;
+  padding: 1.5vh 4vh 1.7vh;
   border-radius: 999px;
   background: var(--panel);
   backdrop-filter: blur(6px);
   text-align: center;
   white-space: nowrap;
   pointer-events: none;
+  z-index: 3;
 }
 
-#status-main { font-size: 3vh; }
-#status-sub { margin-top: 0.4vh; font-size: 2vh; color: var(--muted); }
+#status-main { font-family: var(--plain); font-size: 3.8vh; font-weight: 700; }
+#status-sub { margin-top: 0.3vh; font-size: 1.9vh; color: var(--muted); }
 #status-sub:empty { display: none; }
 
 body.empty #status-main { animation: glow 2.4s ease-in-out infinite; }
@@ -76,6 +80,7 @@ body.empty #status-main { animation: glow 2.4s ease-in-out infinite; }
   position: fixed;
   inset: 0;
   pointer-events: none;
+  z-index: 2;
 }
 
 .tag {
@@ -93,32 +98,26 @@ body.empty #status-main { animation: glow 2.4s ease-in-out infinite; }
 }
 
 .tag-name { font-size: 2.4vh; }
-.tag-sub { font-size: 1.7vh; color: var(--muted); }
+.tag-sub { font-size: 1.6vh; color: var(--muted); }
 .tag.low .tag-sub { color: #ff9c8a; }
 .tag.resting { opacity: 0.6; }
 .tag.gone { opacity: 0; }
 
-/* The grip, one dot per button: appears as soon as a finger lands, and turns
-   gold when all four are held and the wand is listening for a spell. */
-.tag-grip {
-  display: none;
-  justify-content: center;
-  gap: 0.7vh;
-  margin-top: 0.5vh;
+/* A star for every spell from the card this wizard has got. */
+.tag-stars {
+  font-size: 2.6vh;
+  line-height: 1.1;
+  letter-spacing: 0.15em;
+  color: var(--gold);
+  text-shadow: 0 0 1vh rgba(226, 183, 93, 0.8);
 }
-.tag.gripping .tag-grip { display: flex; }
-.tag-grip i {
-  width: 1.1vh;
-  height: 1.1vh;
-  border-radius: 50%;
-  background: rgba(185, 169, 221, 0.3);
-}
-.tag-grip i.on { background: var(--ink); }
-.tag.casting .tag-grip i { background: var(--gold); box-shadow: 0 0 1vh var(--gold); }
-.tag.casting { opacity: 1; box-shadow: 0 0 2vh rgba(226, 183, 93, 0.45); }
+.tag-stars:empty { display: none; }
+
+/* Lit while this wizard's wand is drawing. */
+.tag.casting { opacity: 1; box-shadow: 0 0 2.4vh var(--trim, var(--gold)); }
 
 /* A crowd: keep the names, drop the second line and tighten up. */
-body.crowded .tag-sub { display: none; }
+body.crowded .tag-sub, body.crowded .tag-stars { display: none; }
 body.crowded .tag-name { font-size: 1.9vh; }
 body.crowded .tag { padding: 0.4vh 1.1vh 0.5vh; }
 
@@ -127,12 +126,13 @@ body.crowded .tag { padding: 0.4vh 1.1vh 0.5vh; }
   position: absolute;
   margin-top: -8vh; /* above the name tag */
   transform: translateX(-50%);
-  font-size: 6vh;
+  font-size: 7.5vh;
   font-style: italic;
   color: #fff;
   text-shadow: 0 0 1.5vh var(--trim, var(--gold)), 0 0 4vh var(--trim, var(--gold));
   white-space: nowrap;
   animation: rise 2.6s ease-out forwards;
+  z-index: 4;
 }
 
 @keyframes rise {
@@ -152,7 +152,7 @@ body.crowded .tag { padding: 0.4vh 1.1vh 0.5vh; }
   filter: drop-shadow(0 0 0.8vh var(--trim, var(--gold)));
 }
 
-/* Spell gestures (spellbook.js): strokes draw themselves on. */
+/* Spell gestures (lessons.js): strokes draw themselves on. */
 .shape-stroke {
   fill: none;
   stroke: #fff;
@@ -168,48 +168,132 @@ body.crowded .tag { padding: 0.4vh 1.1vh 0.5vh; }
 
 @keyframes draw-on { to { stroke-dashoffset: 0; } }
 
-/* The spellbook: a spell to try, in the corner, turning a page now and then. */
-#spellbook {
+.shape-spark { fill: #fff; opacity: 0; }
+
+/* The practice card: one spell to try, big enough to copy from across the
+   room. The line shows the shape, the gold dot where to start, the running
+   spark which way to go, and the caster's own drawing appears over it. */
+#lesson {
   position: fixed;
-  left: 5vw;
-  bottom: 5vh;
-  width: 24vh;
-  padding: 1.4vh 1.6vh 1.6vh;
-  border-radius: 1.4vh;
-  border-top: 0.35vh solid var(--gold);
-  background: var(--panel);
+  left: 4vw;
+  top: 50%;
+  width: 50vh;
+  padding: 2.2vh 2.4vh 2.4vh;
+  border-radius: 3.5vh;
+  border: 0.5vh solid var(--gold);
+  background: linear-gradient(160deg, rgba(48, 30, 96, 0.9), rgba(18, 10, 44, 0.92));
+  box-shadow: 0 0 5vh rgba(120, 80, 255, 0.35), inset 0 0 6vh rgba(120, 80, 255, 0.18);
   text-align: center;
   pointer-events: none;
+  transform: translateY(-50%);
   transition: opacity 0.6s, border-color 0.4s, box-shadow 0.4s;
+  z-index: 2;
 }
 
 /* Nobody to cast yet, a debug panel in the same corner, or a full stage. */
-body.empty #spellbook, body.telemetry #spellbook, body.crowded #spellbook { opacity: 0; }
+body.empty #lesson, body.telemetry #lesson, body.crowded #lesson { opacity: 0; }
 
-#spellbook h2 {
-  margin: 0 0 0.6vh;
-  font-size: 1.5vh;
-  font-weight: normal;
-  letter-spacing: 0.3em;
+#lesson h2 {
+  margin: 0 0 0.4vh;
+  font-family: var(--plain);
+  font-size: 2.6vh;
+  font-weight: 700;
+  letter-spacing: 0.12em;
   text-transform: uppercase;
   color: var(--gold);
 }
 
-.spellbook-art .shape {
+.lesson-art .shape {
   display: block;
-  width: 15vh;
-  height: 15vh;
+  width: 40vh;
+  height: 40vh;
   margin: 0 auto;
   overflow: visible;
 }
-.spellbook-art .shape-stroke { stroke: var(--ink); animation-duration: 1.6s; }
-.spellbook-name { margin-top: 0.6vh; font-size: 2.4vh; font-style: italic; }
-.spellbook-note { margin-top: 0.3vh; font-size: 1.5vh; line-height: 1.3; color: var(--muted); }
+.lesson-art .shape-stroke {
+  stroke: rgba(244, 236, 255, 0.92);
+  animation-duration: 1.5s;
+  filter: drop-shadow(0 0 1.2vh rgba(170, 130, 255, 0.9));
+}
+.lesson-art .shape-start { animation: start-dot 1.2s ease-in-out infinite; transform-box: fill-box; transform-origin: center; }
+.lesson-art .shape-spark { opacity: 1; filter: drop-shadow(0 0 1vh #fff); }
 
-#spellbook.cast { border-color: #fff; box-shadow: 0 0 3vh rgba(226, 183, 93, 0.5); }
-#spellbook.cast .spellbook-note { color: var(--gold); }
+@keyframes start-dot {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.45); }
+}
+
+/* What the wand is drawing, in its wizard's colour. */
+.ink-line {
+  fill: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: 0.95;
+}
+.ink-line.fading { opacity: 0; transition: opacity 1.5s ease-in 0.2s; }
+.ink-line.good { stroke: #ffe58a !important; }
+.ink-line.off { transition-duration: 0.6s; }
+
+.lesson-name {
+  margin-top: 0.2vh;
+  font-size: 5.6vh;
+  font-style: italic;
+  color: #fff;
+  text-shadow: 0 0 2vh rgba(170, 130, 255, 0.9);
+}
+.lesson-how {
+  margin-top: 0.4vh;
+  min-height: 4.6vh;
+  font-family: var(--plain);
+  font-size: 3.6vh;
+  font-weight: 700;
+  line-height: 1.25;
+  color: var(--ink);
+}
+
+/* One pip per spell on the way: gold once somebody has cast it. */
+.lesson-pips { display: flex; justify-content: center; gap: 1vh; margin-top: 1.6vh; }
+.lesson-pips i {
+  width: 1.5vh;
+  height: 1.5vh;
+  border-radius: 50%;
+  background: rgba(185, 169, 221, 0.28);
+}
+.lesson-pips i.done { background: var(--gold); box-shadow: 0 0 1vh var(--gold); }
+.lesson-pips i.now { outline: 0.3vh solid #fff; outline-offset: 0.3vh; }
+
+#lesson.won {
+  border-color: #fff;
+  box-shadow: 0 0 9vh rgba(255, 215, 94, 0.85), inset 0 0 6vh rgba(255, 215, 94, 0.3);
+  animation: pop 0.6s ease-out;
+}
+#lesson.won .lesson-how { color: #ffe58a; font-size: 4.2vh; }
+#lesson.won .shape-stroke { stroke: #ffe58a; }
+#lesson.nearly { animation: wiggle 0.5s ease-in-out; }
+#lesson.nearly .lesson-how { color: #9fe3ff; }
+
+@keyframes pop {
+  0% { transform: translateY(-50%) scale(1); }
+  35% { transform: translateY(-50%) scale(1.07); }
+  100% { transform: translateY(-50%) scale(1); }
+}
+@keyframes wiggle {
+  0%, 100% { transform: translateY(-50%) rotate(0); }
+  25% { transform: translateY(-50%) rotate(-1.6deg); }
+  75% { transform: translateY(-50%) rotate(1.6deg); }
+}
+
+/* Darker corners pull the eye to the circle. */
+#vignette {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  background: radial-gradient(ellipse at 55% 50%, transparent 55%, rgba(4, 2, 14, 0.6) 100%);
+  z-index: 1;
+}
 
 #toast {
+  z-index: 5;
   position: fixed;
   top: 5vh;
   right: 5vw;
@@ -227,6 +311,7 @@ body.empty #spellbook, body.telemetry #spellbook, body.crowded #spellbook { opac
 #toast.show { opacity: 1; transform: none; }
 
 #version {
+  z-index: 6;
   position: fixed;
   right: 5vw;
   bottom: 5vh;
@@ -236,6 +321,7 @@ body.empty #spellbook, body.telemetry #spellbook, body.crowded #spellbook { opac
 
 /* Telemetry: a debug panel, off by default. Tap the version label or press T. */
 #telemetry {
+  z-index: 6;
   position: fixed;
   left: 5vw;
   bottom: 5vh;

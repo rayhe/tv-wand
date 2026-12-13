@@ -1,5 +1,6 @@
-// stage.js — the scene: a moonlit stone circle, the avatars standing in an
-// arc that re-frames itself as wands join and leave, and particle spells.
+// stage.js — the scene: a stone circle under a moon and northern lights, the
+// avatars standing in an arc that re-frames itself as wands join and leave,
+// and particle spells.
 
 import * as THREE from 'three';
 import { glowMap, hashString } from './avatar.js';
@@ -174,6 +175,9 @@ export class Stage {
     this.emitters = []; // spread-out emission over time
     this.clock = new THREE.Clock();
     this.time = 0;
+    this.shift = 0; // how far right the picture sits, as a fraction of its width
+    this.shiftTarget = 0;
+    this.nextMeteorAt = 4;
 
     this._buildWorld();
     this.particles = new Particles(this.scene);
@@ -201,6 +205,14 @@ export class Stage {
     avatar.leave();
   }
 
+  /**
+   * Move the whole picture right by this fraction of the screen's width, to
+   * leave the left side free for something drawn over it.
+   */
+  setShift(fraction) {
+    this.shiftTarget = fraction;
+  }
+
   /** Screen position (CSS px) of a world point, or null if behind the camera. */
   project(v) {
     const p = v.clone().project(this.camera);
@@ -214,25 +226,42 @@ export class Stage {
   _buildWorld() {
     const s = this.scene;
 
-    // Sky dome with a vertical gradient and a glow around the moon.
-    const moonDir = new THREE.Vector3(-0.35, 0.42, -0.84).normalize();
+    // Sky dome: a vertical gradient, a glow around the moon, and northern
+    // lights hanging over the stones.
+    // The camera looks slightly down, so only the lowest ten degrees of sky are
+    // ever on screen: the moon sits just over the stones, and the lights hang low.
+    const moonDir = new THREE.Vector3(0.11, 0.085, -0.9).normalize();
+    this.skyUniforms = { uMoon: { value: moonDir }, uTime: { value: 0 } };
     s.add(new THREE.Mesh(
       new THREE.SphereGeometry(150, 32, 16),
       new THREE.ShaderMaterial({
         side: THREE.BackSide,
         depthWrite: false,
         fog: false,
-        uniforms: { uMoon: { value: moonDir } },
+        uniforms: this.skyUniforms,
         vertexShader: 'varying vec3 vDir; void main(){ vDir = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }',
         fragmentShader: `
-          uniform vec3 uMoon; varying vec3 vDir;
+          uniform vec3 uMoon; uniform float uTime; varying vec3 vDir;
           void main(){
             float h = clamp(vDir.y, -0.2, 1.0);
-            vec3 horizon = vec3(0.16, 0.09, 0.30);
-            vec3 zenith = vec3(0.012, 0.01, 0.045);
+            vec3 horizon = vec3(0.17, 0.09, 0.32);
+            vec3 zenith = vec3(0.012, 0.01, 0.05);
             vec3 c = mix(horizon, zenith, pow(max(h, 0.0), 0.55));
             float m = max(dot(vDir, uMoon), 0.0);
             c += vec3(0.25, 0.27, 0.4) * pow(m, 24.0) + vec3(0.08, 0.06, 0.16) * pow(m, 4.0);
+            // Two curtains of light that sway and ripple, green low down and violet above.
+            float az = atan(vDir.x, -vDir.z);
+            for (int i = 0; i < 2; i++) {
+              float k = float(i);
+              float base = 0.035 + 0.05 * k + 0.022 * sin(az * (2.0 + k) + uTime * (0.06 + 0.03 * k) + k * 2.0)
+                         + 0.012 * sin(az * 7.0 - uTime * 0.09 + k);
+              float y = vDir.y - base;
+              float curtain = smoothstep(-0.012, 0.02, y) * smoothstep(0.17, 0.015, y);
+              float rays = 0.55 + 0.45 * sin(az * (34.0 + 9.0 * k) + 2.5 * sin(az * 5.0 + uTime * 0.17 + k * 1.7));
+              float breathe = 0.65 + 0.35 * sin(uTime * 0.11 + az * 1.5 + k * 3.0);
+              vec3 tint = mix(vec3(0.15, 0.95, 0.55), vec3(0.55, 0.3, 1.0), smoothstep(0.0, 0.14, y));
+              c += tint * curtain * rays * breathe * (0.26 - 0.08 * k) * smoothstep(1.9, 0.5, abs(az));
+            }
             gl_FragColor = vec4(c, 1.0);
           }`,
       }),
@@ -258,16 +287,38 @@ export class Stage {
       this.starGroups.push(m);
     }
 
-    // Moon.
+    // Moon: a halo, and a disc with a few seas on it.
     const moonAt = moonDir.clone().multiplyScalar(130);
-    for (const [size, color, opacity] of [[46, 0x6f78b8, 0.35], [15, 0xf2f4ff, 1]]) {
-      const sp = new THREE.Sprite(new THREE.SpriteMaterial({
-        map: glowMap(), color, transparent: true, opacity, depthWrite: false, fog: false, blending: THREE.AdditiveBlending,
-      }));
-      sp.position.copy(moonAt);
-      sp.scale.setScalar(size);
-      s.add(sp);
+    const halo = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: glowMap(), color: 0x6f78b8, transparent: true, opacity: 0.4, depthWrite: false, fog: false, blending: THREE.AdditiveBlending,
+    }));
+    halo.position.copy(moonAt);
+    halo.scale.setScalar(46);
+    s.add(halo);
+    const face = document.createElement('canvas');
+    face.width = face.height = 256;
+    const g2 = face.getContext('2d');
+    const shade = g2.createRadialGradient(108, 100, 10, 128, 128, 124);
+    shade.addColorStop(0, '#ffffff');
+    shade.addColorStop(0.75, '#e6e9ff');
+    shade.addColorStop(0.96, '#b9bfe8');
+    shade.addColorStop(1, 'rgba(185,191,232,0)');
+    g2.fillStyle = shade;
+    g2.beginPath();
+    g2.arc(128, 128, 124, 0, Math.PI * 2);
+    g2.fill();
+    g2.fillStyle = 'rgba(120,128,190,0.28)';
+    for (const [x, y, r] of [[92, 88, 30], [150, 70, 18], [170, 140, 34], [104, 160, 22], [136, 112, 12], [70, 130, 12]]) {
+      g2.beginPath();
+      g2.ellipse(x, y, r, r * 0.82, 0.4, 0, Math.PI * 2);
+      g2.fill();
     }
+    const faceMap = new THREE.CanvasTexture(face);
+    faceMap.colorSpace = THREE.SRGBColorSpace;
+    const disc2 = new THREE.Sprite(new THREE.SpriteMaterial({ map: faceMap, transparent: true, depthWrite: false, fog: false }));
+    disc2.position.copy(moonAt);
+    disc2.scale.setScalar(12);
+    s.add(disc2);
 
     // Light.
     s.add(new THREE.HemisphereLight(0x9db0ff, 0x150c26, 1.1));
@@ -369,6 +420,35 @@ export class Stage {
         y: rand(0.6, 4.5), bob: rand(0.2, 0.6), phase: rand(0, 10),
       });
     }
+
+    // Ground mist drifting between the stones.
+    this.mist = [];
+    for (let i = 0; i < 7; i++) {
+      const sp = new THREE.Sprite(new THREE.SpriteMaterial({
+        map: glowMap(), color: 0x8a7fd0, transparent: true, opacity: 0.07, depthWrite: false,
+      }));
+      const size = rand(6, 10);
+      sp.scale.set(size * 1.8, size * 0.5, 1);
+      s.add(sp);
+      this.mist.push({ sp, x: rand(-11, 11), z: rand(-9, -3.5), y: rand(0.3, 0.9), speed: rand(0.08, 0.22) * (i % 2 ? 1 : -1), phase: rand(0, 10) });
+    }
+
+    // Two fire bowls at the back of the stage.
+    this.fires = [];
+    const bowlMat = new THREE.MeshStandardMaterial({ color: 0x241f36, roughness: 0.9, flatShading: true });
+    for (const x of [-3.7, 3.7]) {
+      const stand = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.16, 1.0, 6), bowlMat);
+      stand.position.set(x, 0.5, -2.7);
+      const bowl = new THREE.Mesh(new THREE.CylinderGeometry(0.34, 0.14, 0.24, 8), bowlMat);
+      bowl.position.set(x, 1.1, -2.7);
+      const glow = new THREE.Sprite(new THREE.SpriteMaterial({
+        map: glowMap(), color: 0xff9a3c, transparent: true, opacity: 0.9, depthWrite: false, blending: THREE.AdditiveBlending,
+      }));
+      glow.position.set(x, 1.42, -2.7);
+      s.add(stand, bowl, glow);
+      this.fires.push({ at: new THREE.Vector3(x, 1.24, -2.7), glow, acc: 0, phase: rand(0, 10) });
+    }
+    this.fireCols = ['#ff4a12', '#ff8a1e', '#ffc850', '#ff6a00'].map(srgb);
   }
 
   // ---------- Layout ----------
@@ -414,12 +494,25 @@ export class Stage {
     for (let i = 0; i < n; i++) halfWidth = Math.max(halfWidth, Math.abs(this._slot(i, n).x) + 1.1);
     const vfov = THREE.MathUtils.degToRad(CAMERA_FOV);
     const hfov = 2 * Math.atan(Math.tan(vfov / 2) * this.camera.aspect);
-    const dist = Math.max(4.8, halfWidth / Math.tan(hfov / 2) + 0.6);
+    // With the picture moved over, the wizards have less of the width to themselves.
+    this.shift += (this.shiftTarget - this.shift) * (1 - Math.exp(-dt * 3));
+    if (Math.abs(this.shift - this.shiftTarget) < 0.0005) this.shift = this.shiftTarget;
+    if (this.shift !== this._shiftApplied) this._applyShift();
+    const dist = Math.max(5.6, halfWidth / (Math.tan(hfov / 2) * (1 - 2 * this.shift)) + 0.6);
     const sway = Math.sin(this.time * 0.11) * 0.25;
     this.camPos.set(sway, 1.45 + dist * 0.09, dist);
     this.camera.position.lerp(this.camPos, 1 - Math.exp(-dt * 1.5));
     this.lookAt.set(0, 1.15, 0);
     this.camera.lookAt(this.lookAt);
+  }
+
+  _applyShift() {
+    const el = this.renderer.domElement;
+    const w = el.clientWidth || window.innerWidth;
+    const h = el.clientHeight || window.innerHeight;
+    this._shiftApplied = this.shift;
+    if (this.shift) this.camera.setViewOffset(w, h, -w * this.shift, 0, w, h);
+    else this.camera.clearViewOffset();
   }
 
   _resize() {
@@ -429,6 +522,7 @@ export class Stage {
     this.renderer.setSize(w, h, false);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
+    this._applyShift();
     const bufH = this.renderer.getDrawingBufferSize(new THREE.Vector2()).y;
     this.particles.material.uniforms.uProj.value = bufH / (2 * Math.tan(THREE.MathUtils.degToRad(CAMERA_FOV) / 2));
   }
@@ -459,6 +553,32 @@ export class Stage {
       w.sp.material.opacity = 0.5 + 0.35 * Math.sin(t * 1.9 + w.phase);
     }
     this.warmLight.intensity = 5.5 + Math.sin(t * 7.3) * 0.4 + Math.sin(t * 13.1) * 0.25;
+    this.skyUniforms.uTime.value = t;
+    for (const m of this.mist) {
+      m.x += m.speed * dt;
+      if (m.x > 13) m.x = -13;
+      else if (m.x < -13) m.x = 13;
+      m.sp.position.set(m.x, m.y + Math.sin(t * 0.2 + m.phase) * 0.15, m.z);
+      m.sp.material.opacity = 0.055 + 0.03 * Math.sin(t * 0.3 + m.phase);
+    }
+    for (const f of this.fires) {
+      f.acc += 46 * dt;
+      while (f.acc >= 1) {
+        f.acc -= 1;
+        this.particles.emit(
+          new THREE.Vector3(f.at.x + rand(-0.16, 0.16), f.at.y, f.at.z + rand(-0.16, 0.16)),
+          new THREE.Vector3(rand(-0.12, 0.12), rand(0.7, 1.5), rand(-0.12, 0.12)),
+          this.fireCols[(Math.random() * 4) | 0], rand(0.12, 0.26), rand(0.45, 0.9), 0.6, 0.5,
+        );
+      }
+      const flick = 0.8 + 0.12 * Math.sin(t * 9 + f.phase) + 0.08 * Math.sin(t * 17.3 + f.phase * 2);
+      f.glow.scale.setScalar(1.9 * flick);
+      f.glow.material.opacity = 0.75 * flick;
+    }
+    if (t >= this.nextMeteorAt) {
+      this.nextMeteorAt = t + rand(7, 18);
+      this._meteor();
+    }
 
     for (let i = this.emitters.length - 1; i >= 0; i--) {
       const e = this.emitters[i];
@@ -526,14 +646,91 @@ export class Stage {
     }
   }
 
-  /** Glowing motes left by the wand tip while all four grip buttons are held. */
+  /** A shooting star across the back of the sky. */
+  _meteor() {
+    const from = new THREE.Vector3(rand(-70, 70), rand(38, 60), -95);
+    const v = new THREE.Vector3(rand(-1, 1) < 0 ? -42 : 42, rand(-20, -10), 0);
+    const white = srgb('#eaf0ff');
+    let t = 0;
+    this.transients.push((dt) => {
+      t += dt;
+      from.addScaledVector(v, dt);
+      for (let i = 0; i < 3; i++) {
+        this.particles.emit(from.clone().addScaledVector(v, -i * dt / 3), new THREE.Vector3(0, 0, 0), white, 1.5 * (1 - t / 0.9), 0.45, 0, 1);
+      }
+      return t < 0.9;
+    });
+  }
+
+  /** A ring of light spreading over the floor from a point. */
+  _ring(center, hex, reach = 2.6, dur = 0.9) {
+    const ring = new THREE.Mesh(
+      new THREE.RingGeometry(0.82, 1, 48),
+      new THREE.MeshBasicMaterial({ color: hex, transparent: true, opacity: 0.8, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }),
+    );
+    ring.rotation.x = -Math.PI / 2;
+    ring.position.set(center.x, 0.02, center.z);
+    this.scene.add(ring);
+    let t = 0;
+    this.transients.push((dt) => {
+      t += dt;
+      const f = t / dur;
+      ring.scale.setScalar(0.2 + reach * (1 - (1 - f) * (1 - f)));
+      ring.material.opacity = 0.8 * Math.max(0, 1 - f);
+      if (f < 1) return true;
+      this.scene.remove(ring);
+      ring.geometry.dispose();
+      ring.material.dispose();
+      return false;
+    });
+  }
+
+  /**
+   * The line of light a wand tip leaves while it draws. Motes are laid along
+   * the tip's path, not just where it is each frame, so a fast sweep still
+   * leaves an unbroken line.
+   */
   trail(avatar) {
     const tip = avatar.tipWorld();
+    const from = avatar.trailFrom ?? tip;
     const c = srgb(avatar.design.trim);
-    for (let i = 0; i < 3; i++) {
-      const v = new THREE.Vector3(rand(-0.08, 0.08), rand(-0.05, 0.1), rand(-0.08, 0.08));
-      this.particles.emit(tip, v, c, rand(0.035, 0.07), rand(0.9, 1.4), 0, 0.6);
+    const white = srgb('#ffffff');
+    const gap = from.distanceTo(tip);
+    const n = Math.max(1, Math.min(40, Math.ceil(gap / 0.012)));
+    const p = new THREE.Vector3();
+    const still = new THREE.Vector3();
+    for (let i = 1; i <= n; i++) {
+      p.lerpVectors(from, tip, i / n);
+      this.particles.emit(p, still, c, 0.085, 1.5, 0, 1);
+      if (i % 2 === 0) this.particles.emit(p, still, white, 0.035, 1.1, 0, 1);
     }
+    if (Math.random() < 0.5) {
+      this.particles.emit(tip, new THREE.Vector3(rand(-0.15, 0.15), rand(-0.1, 0.2), rand(-0.15, 0.15)), c, rand(0.03, 0.06), rand(0.6, 1.1), -0.4, 0.6);
+    }
+    avatar.trailFrom = tip;
+  }
+
+  /** The wand stopped drawing: the next line starts afresh. */
+  trailEnd(avatar) {
+    avatar.trailFrom = null;
+  }
+
+  /** Somebody got the spell on the card: a fountain of gold around them, and a hop. */
+  celebrate(avatar) {
+    const base = avatar.root.position.clone();
+    const golds = ['#ffd75e', '#fff2b0', '#ffb347', '#ffffff'].map(srgb);
+    avatar.levitate = Math.max(avatar.levitate, 1.3);
+    this._ring(base, 0xffd75e, 3.4, 1.1);
+    this._flash(base.clone().setY(1.4), 0xffe08a, 5, 0.7);
+    this._over(1.2, 260, () => {
+      const ang = rand(0, Math.PI * 2);
+      const r = rand(0.5, 0.9);
+      this.particles.emit(
+        new THREE.Vector3(base.x + Math.cos(ang) * r, 0.05, base.z + Math.sin(ang) * r),
+        new THREE.Vector3(Math.cos(ang) * rand(0.2, 1.1), rand(3.2, 5.6), Math.sin(ang) * rand(0.2, 1.1)),
+        golds[(Math.random() * 4) | 0], rand(0.07, 0.15), rand(1.1, 2), -4.5, 0.6,
+      );
+    });
   }
 
   spell(avatar, name) {
@@ -543,7 +740,8 @@ export class Stage {
     const color = srgb(look.color);
     const P = this.particles;
     const tmp = new THREE.Vector3();
-    this._flash(tip, look.color, 1.6, 0.45);
+    this._flash(tip, look.color, 2.2, 0.5);
+    this._ring(avatar.root.position, look.color);
 
     switch (look.kind) {
       case 'light':
