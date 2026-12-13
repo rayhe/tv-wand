@@ -342,6 +342,37 @@ body.empty #ritual { opacity: 0; }
 #wands-up:active { background: var(--gold); color: #1a1030; }
 body.empty #wands-up, body.telemetry #wands-up, body.ritual #wands-up { display: none; }
 
+/* The microphone badge: whether the circle can hear spell words. */
+#ears {
+  position: fixed;
+  left: 4vw;
+  bottom: 12vh;
+  display: flex;
+  align-items: center;
+  gap: 1vh;
+  padding: 0.8vh 1.8vh 0.8vh 1vh;
+  border: 0;
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--ink);
+  font-family: var(--plain);
+  font-size: 2vh;
+  cursor: none;
+  z-index: 4;
+}
+#ears[hidden] { display: none; }
+#ears svg { width: 3.6vh; height: 3.6vh; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; }
+#ears .mic { fill: currentColor; stroke: none; }
+#ears .mic-off { display: none; stroke: #ff8f8f; stroke-width: 2.4; }
+#ears.on { color: var(--gold); }
+#ears.on svg { animation: listening 2.4s ease-in-out infinite; }
+#ears.heard svg { animation: heard 0.6s ease-out; }
+#ears.muted { color: var(--muted); }
+#ears.muted .mic-off { display: block; }
+body.telemetry #ears, body.ritual #ears { display: none; }
+@keyframes listening { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.12); } }
+@keyframes heard { 0% { transform: scale(1.6); } 100% { transform: scale(1); } }
+
 /* Darker corners pull the eye to the circle. */
 #vignette {
   position: fixed;

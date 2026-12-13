@@ -13,12 +13,17 @@
     <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="30" />
 
+    <!-- To hear spell words. What is heard is matched against a short list of
+         phrases on the device; it is not recorded and it goes nowhere. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
     <!-- An always-on display starts itself again after a reboot. -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <!-- Not required: a Portal has a full BLE stack without declaring the feature,
          and with a relay the device's own radio is not used at all. -->
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <uses-feature android:name="android.software.leanback" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
 
@@ -43,6 +48,12 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- The listener, in a process of its own: see EarsService. -->
+        <service
+            android:name=".EarsService"
+            android:exported="false"
+            android:process=":ears" />
 
         <receiver
             android:name=".BootReceiver"

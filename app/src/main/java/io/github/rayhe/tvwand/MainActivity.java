@@ -67,6 +67,7 @@ public final class MainActivity extends Activity implements WandManager.Listener
     private static final int REQ_PERMISSIONS = 1;
     private static final int REQ_ENABLE_BT = 2;
     private static final int REQ_RETURN = 3;
+    private static final int REQ_MICROPHONE = 4;
     private static final long FLUSH_MS = 16;
     private static final String TAG = "WandCircle";
     static final String PREFS = "wandcircle";
@@ -75,6 +76,12 @@ public final class MainActivity extends Activity implements WandManager.Listener
     private WebView web;
     private WandManager wands;
     private Voice voice;
+    private Ears listener;
+    private boolean listen; // listen for spell words (where this build can)
+    private boolean microphoneAsked;
+    private boolean microphoneOn; // the listener has been started and not stopped
+    private boolean earsDown; // the listener died in this launch, or keeps dying in this version
+    private JSONObject listening; // the listener's last report, for a page that loads later
     private boolean pageReady;
     private boolean permitted;
     private String relay; // ws://host:port when wands come from a relay host
@@ -97,7 +104,42 @@ public final class MainActivity extends Activity implements WandManager.Listener
 
         WebView.setWebContentsDebuggingEnabled(true); // chrome://inspect over adb
         wands = new WandManager(this, this);
-        voice = new Voice(this);
+        listener = new Ears(this, new Ears.Sink() {
+            @Override
+            public void heard(String label) {
+                JSONObject ev = event("heard");
+                put(ev, "text", label);
+                post(ev);
+            }
+
+            @Override
+            public void state(String code, String text) {
+                reportListening(code, text);
+            }
+
+            @Override
+            public void crashed() {
+                // Twice in one version is a listener that does not work on this
+                // device. Leave it off rather than have it die at every launch.
+                SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+                boolean again = prefs.getInt("earsFailedIn", 0) == BuildConfig.VERSION_CODE;
+                prefs.edit().putInt("earsFailedIn", BuildConfig.VERSION_CODE)
+                        .putBoolean("earsBroken", again).apply();
+                earsDown = true;
+                microphoneOn = false;
+            }
+        });
+        voice = new Voice(this, new Voice.Ears() {
+            @Override
+            public void talking(long ms) {
+                listener.hush(ms);
+            }
+
+            @Override
+            public void quiet() {
+                listener.unhush(600);
+            }
+        });
         applyFlags(getIntent());
         applyWandExtras(getIntent());
         if (live) showOverLockScreen();
@@ -174,6 +216,11 @@ public final class MainActivity extends Activity implements WandManager.Listener
             if (query != null) edit.putString("query", clearable(query));
             if (intent.hasExtra("live")) edit.putBoolean(PREF_LIVE, intent.getBooleanExtra("live", true));
             if (intent.hasExtra("pin")) edit.putBoolean("pin", intent.getBooleanExtra("pin", false));
+            if (intent.hasExtra("listen")) {
+                edit.putBoolean("listen", intent.getBooleanExtra("listen", true));
+                edit.remove("earsBroken").remove("earsFailedIn"); // asked for by hand: try again
+                earsDown = false;
+            }
             if (intent.hasExtra("return")) edit.putInt("return", Math.max(0, intent.getIntExtra("return", 0)));
             edit.apply();
             if (intent.hasExtra("telemetry")) showTelemetry = intent.getBooleanExtra("telemetry", false);
@@ -183,7 +230,57 @@ public final class MainActivity extends Activity implements WandManager.Listener
         extraQuery = prefs.getString("query", "");
         live = prefs.getBoolean(PREF_LIVE, liveByDefault(this));
         pin = prefs.getBoolean("pin", false);
+        listen = prefs.getBoolean("listen", true);
+        if (prefs.getBoolean("earsBroken", false) && prefs.getInt("earsFailedIn", 0) == BuildConfig.VERSION_CODE) {
+            earsDown = true;
+        }
         returnSeconds = prefs.getInt("return", 0);
+    }
+
+    // ---------- Listening for spell words ----------
+
+    /**
+     * Start listening, asking for the microphone the first time. Only while the
+     * app is on screen: onStop stops it again.
+     *
+     * @param ask whether to put the system's question on screen if the answer is not known yet
+     */
+    private void startListening(boolean ask) {
+        if (!Ears.available() || earsDown) return;
+        if (!listen) {
+            if (microphoneOn) listener.stop();
+            microphoneOn = false;
+            reportListening("off", "Not listening");
+            return;
+        }
+        if (listener.permitted()) {
+            listener.start();
+            microphoneOn = true;
+        } else if (ask && !microphoneAsked) {
+            microphoneAsked = true;
+            requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, REQ_MICROPHONE);
+        } else {
+            reportListening("denied", "Not allowed to use the microphone");
+        }
+    }
+
+    private void reportListening(String code, String text) {
+        listening = event("listening");
+        put(listening, "code", code);
+        put(listening, "text", text);
+        post(listening);
+    }
+
+    /**
+     * For testing without a microphone: adb shell am start ... --es hear /path/to/16k-mono.wav
+     * (or a folder of them). What the keyword model makes of them goes to the log; with
+     * --ez write true it writes down how each one sounds to it instead.
+     */
+    private void hearIfAsked(Intent intent) {
+        String path = intent == null ? null : intent.getStringExtra("hear");
+        if (path == null || !BuildConfig.DEBUG || !Ears.available()) return;
+        intent.removeExtra("hear"); // once, not again at every page load
+        listener.hearFile(path, intent.getBooleanExtra("write", false));
     }
 
     /** An empty string is awkward to pass through adb, so "none" clears a setting too. */
@@ -216,6 +313,8 @@ public final class MainActivity extends Activity implements WandManager.Listener
         if (relay != null) wands.stop(); // the relay host has the wands now
         else requestBluetoothPermissions();
         if (!before.equals(startUrl())) web.loadUrl(startUrl());
+        if (pageReady) startListening(true);
+        hearIfAsked(intent);
         pinTried = false;
         pinIfAsked();
     }
@@ -301,6 +400,10 @@ public final class MainActivity extends Activity implements WandManager.Listener
 
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
+        if (requestCode == REQ_MICROPHONE) {
+            startListening(false);
+            return;
+        }
         if (requestCode != REQ_PERMISSIONS) return;
         boolean ok = results.length > 0;
         for (int r : results) ok &= r == PackageManager.PERMISSION_GRANTED;
@@ -340,6 +443,7 @@ public final class MainActivity extends Activity implements WandManager.Listener
         hideSystemUi();
         cancelReturn();
         if (relay == null && permitted && pageReady) wands.start();
+        if (pageReady) startListening(false);
         pinIfAsked();
     }
 
@@ -349,12 +453,15 @@ public final class MainActivity extends Activity implements WandManager.Listener
         // Let the wands go when the app is backgrounded, so a phone app can have
         // them. An always-on display keeps them: it is coming back.
         if (!live) wands.stop();
+        listener.stop(); // nobody is looking at the circle: the microphone is none of its business
+        microphoneOn = false;
         scheduleReturn();
     }
 
     @Override
     protected void onDestroy() {
         wands.stop();
+        listener.stop();
         voice.shutdown();
         web.destroy();
         super.onDestroy();
@@ -481,9 +588,27 @@ public final class MainActivity extends Activity implements WandManager.Listener
             runOnUiThread(() -> {
                 pageReady = true;
                 wands.replay(); // wands already connected before a page reload
+                if (listening != null) post(listening);
                 flush();
                 maybeStart();
+                startListening(true);
+                hearIfAsked(getIntent());
             });
+        }
+
+        /** The page's microphone badge was tapped: ask again, or say why not. */
+        @JavascriptInterface
+        public void listen() {
+            runOnUiThread(() -> {
+                microphoneAsked = false;
+                startListening(true);
+            });
+        }
+
+        /** The page is about to make speech-like sound of its own for this long. */
+        @JavascriptInterface
+        public void hush(int ms) {
+            listener.hush(Math.max(0, Math.min(ms, 20000)));
         }
 
         @JavascriptInterface

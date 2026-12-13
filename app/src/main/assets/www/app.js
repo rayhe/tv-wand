@@ -17,6 +17,7 @@ import { EASE, StrokeCatcher, closeEnough, joined, judge, judgeLive } from './ca
 import { spellKey, spellName, spellOutline } from './spellmatch.js';
 import { TIPS, renderShape, shapeFor, startLessons } from './lessons.js';
 import { listenInBrowser, say, spellInWords, voiceWhen } from './voice.js';
+import { SPELL_SHAPES } from './spell-shapes.js';
 import { chime } from './sounds.js';
 
 const $ = (s) => document.querySelector(s);
@@ -113,6 +114,7 @@ class Player {
     this.avatar = new Avatar(this.design);
     this.tracker = new MotionTracker(this.pretend ? null : wand.name);
     this.moved = false; // has anybody picked it up yet
+    this.movedAt = -Infinity; // when it was last in somebody's hand
     this.catcher = new StrokeCatcher();
     this.info = {};
     this.battery = null;
@@ -155,6 +157,7 @@ class Player {
     wand.addEventListener('imu', (e) => {
       this.tracker.push(e.detail.samples);
       // Picked up: a wand lying on a table turns at nothing like this rate.
+      if (this.tracker.steady > 0.8) this.movedAt = performance.now();
       if (!this.moved && this.tracker.steady > 0.8) {
         this.moved = true;
         wandIsMoving(this);
@@ -529,9 +532,31 @@ const handlers = {
     onKey(ev.key);
   },
   heard(ev) {
+    const ears = $('#ears');
+    ears.classList.remove('heard');
+    void ears.offsetWidth; // start the little jump again
+    ears.classList.add('heard');
     heard(ev.text);
   },
+  listening(ev) {
+    showEars(ev.code);
+  },
 };
+
+/** The microphone badge: on (listening), silent (switched off at the device), denied, off, failed. */
+const EARS = {
+  on: ['on', 'Say a spell!'],
+  silent: ['muted', 'Microphone is off'],
+  denied: ['muted', 'Tap to let me listen'],
+};
+function showEars(code) {
+  const ears = $('#ears');
+  const [look, words] = EARS[code] || [];
+  ears.hidden = !look;
+  ears.className = look || '';
+  $('#ears-text').textContent = words || '';
+}
+$('#ears').addEventListener('click', () => bridge?.listen?.());
 
 /**
  * Somebody said something. A spell's name turns the card to that spell and
@@ -539,12 +564,18 @@ const handlers = {
  */
 function heard(text) {
   const words = ` ${String(text).toLowerCase()} `;
-  const spell = spellInWords(text);
+  // The app's own listener names the spell outright; anything else is matched by ear.
+  const key = String(text).trim().toLowerCase().replace(/ /g, '_');
+  const spell = SPELL_SHAPES[key] ? { key, name: SPELL_SHAPES[key].name } : spellInWords(text);
   if (spell) {
     lessons.request(spell.key);
     return spell.name;
   }
   if (/ wands? (up|ready) /.test(words)) {
+    // Only for somebody with a wand in their hand: "hands up!" across the room
+    // sounds much the same, and should not stop a game nobody is playing.
+    const held = [...players.values()].some((p) => !p.pretend && performance.now() - p.movedAt < 20000);
+    if (!held) return null;
     ritual.begin();
     return 'wands up';
   }

@@ -1,0 +1,261 @@
+# How the keyword model itself spells each spell when it hears it said: one line per
+# spelling, the spell's key, then the word pieces. make_keywords.py adds these to
+# keywords.txt, so that what the model hears is something it is listening for.
+#
+# Made by playing recordings of every spell name to the app's listener with
+#   adb shell am start -n io.github.rayhe.tvwand/.MainActivity --es hear <folder> --ez write true
+# and reading the log (see the README). Spellings that are ordinary words ("places",
+# "sale") were taken out by hand: they would be heard in any conversation.
+
+aberto	▁A VER T O
+aberto	▁A H ▁THEIR ▁TO E
+aberto	▁A B OR D O
+aberto	▁A VER TI
+aberto	▁A ▁VERY ▁TO
+accio	▁A CK I O
+accio	▁O X I O
+accio	▁O X Y O
+accio	▁A CK E Y O
+accio	▁A K I O
+aguamenti	▁A R CH W O MAN TI
+aguamenti	▁A R G U MENT E
+aguamenti	▁A U G LA MENT I
+aguamenti	▁A U G U A TI
+aguamenti	▁A U G ▁W O MAN TI
+aguamenti	▁A U G ▁W O MAN TY
+aguamenti	▁A U G ▁W O MAN ▁TEA CH
+alohomora	▁A L T HO UGH ▁HO MO RA
+alohomora	▁A L T HO UGH ▁HE LL ▁MORE A
+alohomora	▁A L T HO UGH ▁HO ▁MO RA
+alohomora	▁A L T HO UGH ▁HOME ▁MO RA
+alohomora	▁A ▁LO W ▁HO ▁MO RA
+alohomora	▁HE LL O ▁HO MO RA
+anteoculatia	▁AN TI O CH U LA SH
+anteoculatia	▁AN TI O ▁K I LL ▁A ▁S H U A
+anteoculatia	▁AND ▁DE O C UL ATION
+anteoculatia	▁AND ▁DE O C UL US HA
+appare_vestigium	▁A ▁P E ER ▁ VE S T IG I UM
+appare_vestigium	▁A ▁PA IR ▁ VE S T ▁A ▁G M
+appare_vestigium	▁A ▁PA IR ▁OF ▁ EST Y ▁ UM
+appare_vestigium	▁APP E AR ▁ VE S T IG I UM
+arania_exumai	▁A ▁RA N IA ▁EX U MA I
+arania_exumai	▁A ▁RA N IA ▁EX U MAN I
+arania_exumai	▁I RA N IA ▁EX U B A I
+arania_exumai	▁I RA N IA ▁EX U MAN I
+ascendio	▁A R S EN ▁DI O
+ascendio	▁A W ES S I O
+ascendio	▁A W ES ▁AND ▁THE ▁A H
+ascendio	▁AS C END IA
+ascendio	▁AS S AN DI O
+ascendio	▁AS ▁S AN ▁DI O
+ascendio	▁AS ▁S END ▁THE O D
+bombarda	▁BO M B ARD A
+bombarda	▁BO M ARD A
+bombarda	▁BO M B AR A ▁DO T
+bombarda	▁BO M B AR ▁DA
+bombarda	▁BO M B AR ▁DO T
+bombarda	▁BO M ▁A R TA
+bombarda	▁BU M ▁B AR ▁DA
+brachiabindo	▁B RE A K I ▁A B IN D OW
+brachiabindo	▁B RE A K Y ▁A B IN D OW
+brachiabindo	▁B RE A K Y ▁A ▁BI ND A
+brachiabindo	▁B RE A K Y ▁AND ▁VI ND O
+calvorio	▁C AL V AR IA
+calvorio	▁C AL V AR IA O
+calvorio	▁K AL ▁VA RI A
+cantis	▁K ANT IS E
+cantis	▁CAN T O S
+cantis	▁K ANT AS
+colloportus	▁CALL ▁A ▁P OR CH ES
+colloportus	▁COL O ▁PO OR ▁T US
+colloportus	▁CALL ▁A ▁P OR CH OUS
+colloportus	▁COL LO ▁PO OR ▁T US S
+colloportus	▁COL O ▁PO OR ▁T US S
+colloshoo	▁COL A SH I O
+colloshoo	▁COL O S HO O D
+colloshoo	▁COL O ▁S HO E
+colloshoo	▁COL O ▁S HO O D
+colovaria	▁CO AL ▁OF ▁ARE A
+colovaria	▁COL A ▁VA RI A
+colovaria	▁HO LL A ▁VA RI A
+confringo	▁CON F ER ING ▁GO
+confringo	▁C E O ▁AND ▁F ▁ R ING A
+confringo	▁C ▁O ▁ N F ▁ R ING A
+confringo	▁C ▁O ▁ N ▁F ▁ R ING LE
+confringo	▁SEE ▁O ▁AND ▁F ▁ R ING O
+confundo	▁CON F UN D A
+confundo	▁C E O ▁AND ▁F UN D U C
+confundo	▁C ▁O ▁ N F ▁F UN D U C
+confundo	▁C ▁O ▁ N F ▁ON ▁DU
+confundo	▁CON F UN D O
+confundo	▁SEE ▁O ▁AND ▁F UN D U C
+densaugeo	▁DE N S A G I O
+densaugeo	▁DE N S A W ▁G I O
+densaugeo	▁DE N S A ▁G E O
+entomorphis	▁AND ▁TO ▁A ▁MO R PH US
+entomorphis	▁AND ▁TO M OR PH OUS
+entomorphis	▁AND ▁TO ▁MORE ▁FI S S
+evanesco	▁E V AN ▁E S CO
+evanesco	▁EVEN ▁NE S CO
+evanesco	▁E V AN ES CO
+evanesco	▁E VER NESS ▁CO
+evanesco	▁EVEN ▁A ▁SE O
+evanesco	▁EVEN ▁AS ▁C E O
+expecto_patronum	▁EX PE C T O ▁PA T RO N OM
+expecto_patronum	▁EX PE C T O ▁PA T RO ▁NUMBER
+expecto_patronum	▁EX PE C T ▁O T T RO ▁NUMBER
+expecto_patronum	▁EX PE C T ▁O P ▁PA T RO N UM
+expecto_patronum	▁EX PE C T ▁O ▁PA T RO N OM
+expelliarmus	▁EX PE LL I ER ▁MI S S
+expelliarmus	▁ X ▁P EL LE Y ▁ R ▁MU S T
+expelliarmus	▁ X ▁P EL LE Y ▁A R M ▁US
+expelliarmus	▁ X ▁P EL LE Y ▁ARE ▁MU S T
+expelliarmus	▁ X ▁P EL LE Y ▁OUR ▁MU S T
+expelliarmus	▁EX PE LL I ER NESS
+expelliarmus	▁EX PE LL IA ▁MI S S
+expulso	▁EX P EL ▁SO
+expulso	▁EX P UL S O
+finestra	▁F IN EST RA
+finestra	▁ VE NE S TER
+finestra	▁PH EN IST RA T
+finite	▁F IN IT E
+finite	▁F IN AN E ▁TA
+flagrate	▁F LA G R ATE
+flagrate	▁F LA G ▁RA TE
+flipendo	▁F LI P END O
+flipendo	▁F LI P - END A
+flipendo	▁F LI P ▁AND ▁DO
+flipendo	▁F LI P ▁BE ND AL
+flipendo	▁F LI P ▁P EN ▁DO UGH
+glacius	▁G LA S IS
+glacius	▁G LA CI US
+glacius	▁G LA CI ▁US
+herbivicus	▁HER ▁VI VI K US
+herbivicus	▁HER B IV IC US
+herbivicus	▁HER ▁BI VO CA S
+immobulus	▁I M MO B IL OUS
+immobulus	▁I ▁A GE ▁MAR ▁ U ▁ LU S
+immobulus	▁I ▁A GE ▁MO B IL ES
+immobulus	▁I ▁A GE ▁MO B ▁YOU ▁LO S
+impedimenta	▁IMP ED I MENT A
+impedimenta	▁I ' M ▁P EN N Y ▁ MENT AL
+impedimenta	▁I ' M ▁P ET TY ▁MAN T AR
+impedimenta	▁I ' M ▁P ET TY ▁ME N TA
+impedimenta	▁I ' M ▁P ET TY ▁ME N ▁TA X
+incarcerous	▁IN C AR C ER OUS
+incarcerous	▁IN ▁C AR TH UR AS
+incendio	▁IN ▁S END IA
+incendio	▁IN S AN DI O
+incendio	▁IN ▁S AN ▁DI O
+lumos	▁ LU M S
+lumos	▁ LU ▁MO S S
+lumos	▁LO OM ▁WAS
+lumos	▁LO U ▁MO S S
+lumos_maxima	▁ LU M OW ' ▁MA X IM A
+lumos_maxima	▁ LU ▁MO S S ▁MA X IM A
+lumos_maxima	▁LO OM O S ▁MA X IM A
+lumos_maxima	▁LO OM ▁MO S S ▁MA X IM A
+lumos_maxima	▁LO S ▁MA X IM A
+lumos_maxima	▁LO SE ▁MA X IM A
+lumos_maxima	▁LO U MO S ▁MA X IM A
+lumos_maxima	▁LO U ▁MO S S ▁MA X IM A
+melefors	▁ME LL I E ▁F UR S
+melefors	▁ME LI F ERS
+melefors	▁ME LL I E F ERS
+meteolojinx	▁ME DI O ▁LO G IC S
+mucus_ad_nauseum	▁MU C US ▁A D ▁NA U SE ▁HIM
+mucus_ad_nauseum	▁MU C US ▁A D ▁NA U SE
+mucus_ad_nauseum	▁MU C US ▁A D ▁NA U SE UM
+next_spell	▁NEXT ▁SP E LL
+next_spell	▁NEXT ▁SP I LL
+nox	▁K N O X
+orchideous	▁OR ▁K IT I US
+orchideous	▁OR ▁K IT TY ▁IS
+petrificus_totalus	▁PA Y ▁T RI F IC ▁IS ▁TO T AL IS
+petrificus_totalus	▁HAD ▁RE F I K EST ▁TO T AL IST
+petrificus_totalus	▁P E A CH ER Y ▁F IGHT ▁AS ▁TO ▁TA IL IST S
+petrificus_totalus	▁P E A ▁T RE E ▁F Y K AS ▁TO ▁TA LI S
+petrificus_totalus	▁P ET RI F I K EST ▁TO T AL IST S
+petrificus_totalus	▁PA T RI F IC ▁IS ▁TO T AL IS
+petrificus_totalus	▁PA Y ▁T RI F IC ▁IS ▁TO T AL IST S
+piertotum_locomotor	▁P E ER ▁TO D D ▁HIM ▁LO C AL ▁MO T OR
+piertotum_locomotor	▁P E ER ▁TO D D ▁HIM ▁LO K O TA
+piertotum_locomotor	▁P E ER ▁TO T AL ▁LO C AL ▁MO T OR
+piertotum_locomotor	▁P E ER ▁TO TE ▁HIM ▁LO CO MO T OR
+protego	▁PRO T O G LE
+protego	▁PRO TE C ▁O
+protego	▁PRO TE G O
+protego	▁PRO T O G A
+protego	▁PRO T O G O
+quietus	▁QU I ET US
+quietus	▁K ▁W I Z ATION
+quietus	▁K ▁W ▁ Y ET ▁US
+reducto	▁RE D U C T O
+reducto	▁RE D U C T OR
+reparo	▁RA P AR O
+reparo	▁RE P AR O
+reparo	▁RA P AR A O
+reparo	▁RA P OR O UGH
+revelio	▁RE VE LL E O
+revelio	▁RA RE ▁VA LL E Y ▁O
+revelio	▁RE VE LI ER
+revelio	▁RE VE LI O
+revelio	▁RE VER LE Y ER
+rictusempra	▁RI CH ▁TO ▁S Y M P RA
+rictusempra	▁RI CK ▁DE SE M P RA
+rictusempra	▁RI CK ▁DIS M RA
+rictusempra	▁RI CK ▁TO ▁C E M P RA
+riddikulus	▁RI D IC UL OUS
+riddikulus	▁RE AD Y ▁ Q LU S
+riddikulus	▁RE AD Y ▁ Q ▁ LU S
+riddikulus	▁RE AD Y ▁ Q ▁LE S S
+riddikulus	▁RE AD Y ▁K E W ▁ LU S
+riddikulus	▁RE DI K O LO G IST
+riddikulus	▁RI D IC O LU S
+salvio_hexia	▁S AL VI O ▁HE X IA
+salvio_hexia	▁C E LL VI O ▁HE X IA
+scourgify	▁S C UR ▁ J I FF Y
+scourgify	▁S CO UR AGE ▁ Y PH E
+scourgify	▁S CO UR AGE ▁ Y PH I E
+scourgify	▁S CO UR ▁ J I FF Y
+scourgify	▁S CO UR ▁G I FF Y
+silencio	▁C EL EN C Y O
+silencio	▁S IL ENCE I O
+silencio	▁S IL ENCE ▁E LO
+silencio	▁SE LE N CI A
+silencio	▁SO LE N CI A
+silencio	▁SO ▁LE N S I O
+stupefy	▁ST E W ▁P U FF I
+stupefy	▁ST U P ▁OF ▁F IGHT
+stupefy	▁ST E W ▁P UR ▁F IVE
+stupefy	▁ST U P IF Y
+stupefy	▁ST U P ▁OF F I ED
+the_cheering_charm	▁C HE ER ING ▁CHA R M
+the_cheering_charm	▁SHA R ING ▁CHA R M
+the_cheering_charm	▁SHE AR ING ▁CHA R M
+the_force_spell	▁FOR CE ▁SP E LL
+the_hair_thickening_growing_charm	▁HA IR ▁TH IC KE N ING ▁G ROW ING ▁CHA R M
+the_hour_reversal_charm	▁OUR ▁RE VER S AL ▁CHA R M
+the_sleeping_charm	▁S LE E P ING ▁CHA R M
+the_stretching_jinx	▁ST RE T CH ING ▁JE N K S
+the_stretching_jinx	▁ST RE T CH ING ▁JA N K S
+ventus	▁ V ENT IS
+ventus	▁ V ENT ▁US
+ventus	▁THEN ▁T US
+verdimillious	▁ VER D ING ▁MI LL ION S
+verdimillious	▁ VER D Y ▁MI LL ION S
+verdimillious	▁VI R T ▁E M IL I AR S
+vermillious	▁ VER M I LL IOUS
+vermillious	▁ VER M IL I AR S
+vermillious	▁ VER M IN IOUS
+wands_ready	▁ONE ' S ▁RE AD Y
+wands_ready	▁ON CE ▁RE AD Y
+wands_up	▁ONE S ▁UP
+wingardium_leviosa	▁W IN ▁G ARD I ▁A M ▁LE V Y ▁O S A
+wingardium_leviosa	▁W ING ER TY ▁AND ▁LE VI O S A
+wingardium_leviosa	▁W ING ER TY ▁AND ▁LOVE ▁YOU ▁S IR
+wingardium_leviosa	▁W ING ER TY ▁AND ▁LOVE ▁YOU ▁SO
+wingardium_leviosa	▁W ING ER ▁ D M ▁LE VI O S A
+wingardium_leviosa	▁W ING ▁G AR DE ▁UN LO VI O S A
+wingardium_leviosa	▁WHEN ▁G ARD I UM ▁LE VI O S A
+wingardium_leviosa	▁WHEN ▁G ARD I UM ▁LOVE I O S A

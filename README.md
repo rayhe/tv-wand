@@ -8,7 +8,7 @@ An Android TV app for **Harry Potter: Magic Caster Wands**. Leave it open and ev
 - **Spells, cast by drawing.** Draw a spell's shape in the air and stop: the avatar casts it. Lumos lights the tip, Incendio throws fire, Aguamenti a water arc, Protego a shield bubble, levitation spells lift the caster, and so on; unknown spells burst in a colour of their own, and the wand answers with web-wand's light-and-buzz effects. The app recognises the drawing itself, from the path the tip traced, so no grip is needed. (The wand's own recogniser only listens while all four grip pads are held, which small hands rarely manage: in a four-minute recording of children playing, it recognised nothing.) The matcher forgives size, tilt, squashing, a wind-up before the shape and an overshoot after it.
 - **Made for children.** A big card shows one spell to try: its shape, a gold dot where to start, a spark running along the line to show the direction, and a few words ("Draw a mountain"). The caster's own drawing appears over the shape in their wizard's colour as they make it, and the wand tip leaves a line of light in the scene. Getting the spell on the card earns a star and a fanfare and turns the card to the next one, in an order that climbs from a swipe to shapes with two parts. A child who keeps waving without stopping still gets the card's spell the moment its shape appears. A near miss gets one hint ("Bigger!", "Start at the dot").
 - **Wands up!** Everybody points at the ceiling, then at the screen, and each name lights up as its wand gets there. The first step settles which end of the wand is the tip (the sensor axis pointing up is it; the wands vote, so one left dangling at somebody's side cannot turn the rest round), and the second makes where each wand points count as straight ahead. It runs by itself the first time a wand is picked up, until a circle has confirmed the tip once; after that it is the button in the corner, **Up** on a remote, or the words "wands ready".
-- **It talks.** Every instruction and hint is also spoken, through the device's own text-to-speech, and there are chimes for a spell, a win and a near miss, because the youngest casters cannot read the screen. Saying a spell's name turns the card to that spell and says how to draw it, wherever something is listening (see [Voice](#voice)).
+- **It talks.** Every instruction and hint is also spoken, through the device's own text-to-speech, and there are chimes for a spell, a win and a near miss, because the youngest casters cannot read the screen. It listens too: say a spell's name and the card turns to that spell and says how to draw it; "next spell" turns the card, and "wands up" or "wands ready" starts *Wands up!* (see [Voice](#voice)).
 - **Always on.** Used as a display rather than an app somebody opens (a Portal, a tablet on a stand), it starts itself after a reboot, can be screen-pinned, recovers by itself if the page's renderer or the graphics context is lost, and quietly reloads itself now and then while the circle is empty.
 
 **Remote:** **Up** starts *Wands up!*. **OK** re-centres every wand (point them at the screen first, since there's no compass). You rarely need it: heading drift is corrected automatically whenever a wand rests. **Left** and **Right** turn the practice card to the previous or next spell. **Menu** summons or dismisses three demo wizards, for trying it without wands. On a touchscreen: the **Wands up!** button, tap a name tag to swap witch and wizard, tap anywhere else to re-centre, and tap the version label to show a live telemetry panel.
@@ -102,23 +102,74 @@ Settings are passed as launch extras and remembered:
 | `--ez pin true` | Screen-pin the app. Without device-owner rights the system may ask to confirm; `adb shell am task lock <task>` (what `portal_live.py` does) pins without asking. |
 | `--ei return 120` | Come back to the front 120 seconds after leaving it, with no computer attached. Off by default, because the app cannot tell an idle home screen from a call. |
 | `--es query "ease=normal"` | Extra page parameters, joined with `&`; `none` clears them. `ease=easy` (the default), `normal` or `strict` sets how forgiving casting is. `voice=off` and `sound=off` silence the speech and the chimes. `grip=7/10` writes the grip sensitivity the official app uses to every wand, for the wand's own spell detection. `kind=wizard` or `kind=mixed` changes what avatars start as (witches by default). `tip=-y` forces which sensor axis is the tip, over the measured default and over anything *Wands up!* found. |
+| `--ez listen false` | Do not listen for spell words. `true` (the default, where the build can listen) also gives a listener that has stopped working another try. |
 
 ## Voice
 
 The app speaks through Android's text-to-speech (`Voice.java`); a Portal has an engine built in. It
 only talks while a real wand is in the circle.
 
-Listening for spell words is half built. The page knows what to do with words it is given: it
-matches them to a spell by sound, since recognisers return things like "loo moss" and "expel your
-arm us", then turns the card to that spell and says how to draw it ("next" and "back" turn the
-card too). What is missing is something to do the hearing on the device:
+### Listening
 
-- A Portal has no speech recognition service for apps, and its camera/microphone privacy switch
-  silences the microphone for every app while it is on.
-- In a desktop browser, `?listen` uses the browser's recogniser (which sends audio to the browser
-  maker), for trying it out.
-- Anything else can deliver words as a `{ "type": "heard", "text": "..." }` event, or call
-  `window.wandCircle.heard("lumos")`.
+Say a spell's name and the card turns to that spell and says how to draw it. "Next spell" turns the
+card. "Wands up" or "wands ready" starts *Wands up!*, but only while somebody has a wand in their
+hand, since "hands up" across the room sounds much the same.
+
+A small keyword model does the hearing, on the device ([sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx),
+Apache-2.0). Nothing that is heard is recorded and nothing leaves the device; it is not a speech
+recogniser, and knows only the phrases in `app/src/speech/assets/kws/keywords.txt`. It listens only
+while the circle is on the screen, and stops while the app itself is talking, so that it does not
+obey its own "Now try Lumos". The microphone badge above the *Wands up!* button says what state it
+is in: "Say a spell!", "Microphone is off" (on a Portal, the camera and microphone privacy switch
+silences the microphone for every app), or "Tap to let me listen" when the permission was refused.
+
+The speech library and the model are too big for this repository. Fetch them once, and the next
+build listens; without them the app builds as before and does not:
+
+```bash
+python tools/get_speech.py     # 58 MB library + 16 MB model, from sherpa-onnx's GitHub releases
+./gradlew assembleDebug
+```
+
+Three things about it that are not obvious:
+
+- **The listener runs in a process of its own** (`EarsService`, `android:process=":ears"`). The
+  speech library is native code, and when it fails it takes its process with it; an always-on
+  display must not go dark because of a microphone. If the listener dies it is left off until the
+  next launch, and after dying twice in one version it stays off until `--ez listen true`.
+- **The model's encoder is repaired as it is fetched.** As published, the fixed-size "mobile" copy
+  of this model pads 16 frames to 17 in each of its downsampling steps and then cannot fold them
+  into pairs, so the runtime aborts on the first thing it hears. `get_speech.py` takes the extra
+  frame back out (six graph nodes; it refuses to touch anything that is not exactly that pattern).
+- **The model has never heard of Wingardium Leviosa.** It spells what it hears from 500 word pieces,
+  like somebody writing down a word they do not know: "WHEN GARDIUM LEVIOSA", "ACKIO", "STEW PUFFI".
+  `keywords.txt` therefore lists each spell under its real spelling and under the spellings the
+  model itself produced when played the word (`tools/spellings.txt`). With Windows' two built-in
+  voices saying all 64 spells two ways at two speeds, the real spellings alone were recognised 54%
+  of the time, and 91% with the model's spellings added (78% for a voice whose spellings were not
+  used). Children's voices across a room have not been measured. Words that are also ordinary
+  English cannot be told apart: "knocks" is Nox, and "that's ridiculous" is Riddikulus.
+
+To change what it listens for, edit `tools/make_keywords.py` or `tools/spellings.txt` and run
+`python tools/make_keywords.py build/speech-downloads/bpe.model`. To find how the model spells a new
+word, or to test a list, play it recordings (16 kHz mono WAV) in a debug build:
+
+```bash
+adb push recordings /data/local/tmp/recordings
+adb shell run-as io.github.rayhe.tvwand cp -r /data/local/tmp/recordings files/
+adb shell am start -n io.github.rayhe.tvwand/.MainActivity \
+    --es hear /data/data/io.github.rayhe.tvwand/files/recordings   # add --ez write true to have them written down
+adb logcat -s WandCircle
+```
+
+A `keywords.txt` in that folder adds its phrases for the test, so a list can be tried without a
+rebuild.
+
+Elsewhere: in a desktop browser `?listen` uses the browser's recogniser (which sends audio to the
+browser maker), for trying things out, and anything can deliver words as a
+`{ "type": "heard", "text": "..." }` event or call `window.wandCircle.heard("lumos")`. Words that
+are not one of the app's own labels are matched to a spell by sound, since recognisers return things
+like "loo moss" and "expel your arm us".
 
 ## Debugging
 
@@ -167,6 +218,7 @@ Android WebView has no Web Bluetooth, so the app splits in two:
 | Casting | `www/caster.js`, `www/spellmatch.js` | Cuts a wand's motion into drawings (it starts when the tip moves and ends when it stops), flattens each onto the plane the caster drew it on, and matches it against the 64 spell shapes: resampled, scaled, turned within a limit, compared by dynamic time warping. Also checks a wand that is still moving for the card's spell. |
 | Practice card | `www/lessons.js`, `www/spell-shapes.js` | The spell to try, the lesson order, the caster's ink over the shape, and the hints. |
 | Voice | `Voice.java`, `www/voice.js`, `www/sounds.js` | Spoken instructions through the device's text-to-speech, matching heard words to spells, and synthesised chimes. |
+| Listening | `Ears.java`, `EarsService.java`, `src/speech/…/Listener.java`, `tools/` | A keyword model on the device, in a process of its own, that reports the spell or command it hears. `src/nospeech` holds the stand-in for a build without the speech library. |
 | Motion | `www/tracker.js`, `www/orientation.js`, `www/ritual.js` | Per-wand fusion with web-wand's Mahony filter, the sensor alignment (measured, and checked by *Wands up!*), each gyro's resting offset, and re-centring. |
 | Scene | `www/stage.js`, `www/avatar.js`, `www/app.js` | three.js stone circle, avatars, IK, particle spells, HUD. |
 
