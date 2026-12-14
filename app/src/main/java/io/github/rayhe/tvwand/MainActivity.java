@@ -628,6 +628,12 @@ public final class MainActivity extends Activity implements WandManager.Listener
             runOnUiThread(() -> voice.say(text, interrupt));
         }
 
+        /** Stop the device's own speech (a recorded line is about to be played instead). */
+        @JavascriptInterface
+        public void quiet() {
+            runOnUiThread(() -> voice.stop());
+        }
+
         @JavascriptInterface
         public String version() {
             return BuildConfig.VERSION_NAME;
@@ -701,6 +707,7 @@ public final class MainActivity extends Activity implements WandManager.Listener
             case "png": return "image/png";
             case "svg": return "image/svg+xml";
             case "woff2": return "font/woff2";
+            case "ogg": return "audio/ogg";
             case "txt": return "text/plain";
             default: return "application/octet-stream";
         }

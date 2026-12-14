@@ -68,6 +68,13 @@ final class Voice implements TextToSpeech.OnInitListener {
         tts.speak(text, interrupt ? TextToSpeech.QUEUE_FLUSH : TextToSpeech.QUEUE_ADD, null, "wand-" + (count++));
     }
 
+    /** Stop talking, and forget what was waiting to be said. */
+    void stop() {
+        waiting.clear();
+        if (tts != null && ready) tts.stop();
+        ears.quiet();
+    }
+
     @Override
     public void onInit(int status) {
         if (status != TextToSpeech.SUCCESS || tts == null) {

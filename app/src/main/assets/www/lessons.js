@@ -6,6 +6,7 @@
 
 import { SPELL_SHAPES } from './spell-shapes.js';
 import { fitToOutline, spellKey } from './spellmatch.js';
+import { LINES } from './voice.js';
 
 const SVG = 'http://www.w3.org/2000/svg';
 let markerCount = 0;
@@ -248,7 +249,7 @@ export function startLessons(root, { onLesson = () => {} } = {}) {
         index = i;
         present(LESSONS[i], true);
       } else {
-        present({ key: wanted, how: 'Follow the glowing line', say: 'Follow the glowing line. Start at the gold dot.' }, true);
+        present({ key: wanted, how: 'Follow the glowing line', say: LINES.follow }, true);
       }
       return true;
     },

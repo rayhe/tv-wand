@@ -1,17 +1,16 @@
-// sounds.js — a few chimes, made on the spot (no audio files).
+// sounds.js — a few chimes, made on the spot, and the way out for recorded speech.
 //
 // A child who cannot read the screen still hears at once whether the wand did
 // something: a sparkle for a spell, a fanfare for the one on the card, two
 // soft notes for "nearly".
 
 const params = new URLSearchParams(location.search);
-const muted = params.get('sound') === 'off';
+const muted = params.get('sound') === 'off'; // no chimes; the voices have their own switch
 
 let ctx = null;
 let out = null;
 
-function audio() {
-  if (muted) return null;
+function running() {
   if (!ctx) {
     const Ctx = window.AudioContext || window.webkitAudioContext;
     if (!Ctx) return null;
@@ -24,6 +23,13 @@ function audio() {
   // Android side is allowed to start it by itself.
   if (ctx.state === 'suspended') ctx.resume().catch(() => {});
   return ctx.state === 'running' ? ctx : null;
+}
+
+const audio = () => (muted ? null : running());
+
+/** The audio context to play recorded speech through, or null while the browser will not make a sound. */
+export function speechOutput() {
+  return running();
 }
 
 /** One bell-like note: a sine with a quieter octave above, fading out. */
@@ -65,5 +71,5 @@ export function chime(kind) {
 
 // Wake the audio on the first touch or key, for browsers that insist on one.
 for (const type of ['pointerdown', 'keydown', 'touchstart']) {
-  window.addEventListener(type, () => audio(), { once: true, passive: true });
+  window.addEventListener(type, () => running(), { once: true, passive: true });
 }

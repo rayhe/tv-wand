@@ -8,7 +8,7 @@ An Android TV app for **Harry Potter: Magic Caster Wands**. Leave it open and ev
 - **Spells, cast by drawing.** Draw a spell's shape in the air and stop: the avatar casts it. Lumos lights the tip, Incendio throws fire, Aguamenti a water arc, Protego a shield bubble, levitation spells lift the caster, and so on; unknown spells burst in a colour of their own, and the wand answers with web-wand's light-and-buzz effects. The app recognises the drawing itself, from the path the tip traced, so no grip is needed. (The wand's own recogniser only listens while all four grip pads are held, which small hands rarely manage: in a four-minute recording of children playing, it recognised nothing.) The matcher forgives size, tilt, squashing, a wind-up before the shape and an overshoot after it.
 - **Made for children.** A big card shows one spell to try: its shape, a gold dot where to start, a spark running along the line to show the direction, and a few words ("Draw a mountain"). The caster's own drawing appears over the shape in their wizard's colour as they make it, and the wand tip leaves a line of light in the scene. Getting the spell on the card earns a star and a fanfare and turns the card to the next one, in an order that climbs from a swipe to shapes with two parts. A child who keeps waving without stopping still gets the card's spell the moment its shape appears. A near miss gets one hint ("Bigger!", "Start at the dot").
 - **Wands up!** Everybody points at the ceiling, then at the screen, and each name lights up as its wand gets there. The first step settles which end of the wand is the tip (the sensor axis pointing up is it; the wands vote, so one left dangling at somebody's side cannot turn the rest round), and the second makes where each wand points count as straight ahead. It runs by itself the first time a wand is picked up, until a circle has confirmed the tip once; after that it is the button in the corner, **Up** on a remote, or the words "wands ready".
-- **It talks.** Every instruction and hint is also spoken, through the device's own text-to-speech, and there are chimes for a spell, a win and a near miss, because the youngest casters cannot read the screen. It listens too: say a spell's name and the card turns to that spell and says how to draw it; "next spell" turns the card, and "wands up" or "wands ready" starts *Wands up!* (see [Voice](#voice)).
+- **It talks, in seven voices.** Every instruction and hint is also spoken, because the youngest casters cannot read the screen: a teacher explains, a herald welcomes each wand and cheers a win, and every witch and wizard calls out their own spells in a voice of their own. There are chimes for a spell, a win and a near miss. It listens too: say a spell's name and the card turns to that spell and says how to draw it; "next spell" turns the card, and "wands up" or "wands ready" starts *Wands up!* (see [Voice](#voice)).
 - **Always on.** Used as a display rather than an app somebody opens (a Portal, a tablet on a stand), it starts itself after a reboot, can be screen-pinned, recovers by itself if the page's renderer or the graphics context is lost, and quietly reloads itself now and then while the circle is empty.
 
 **Remote:** **Up** starts *Wands up!*. **OK** re-centres every wand (point them at the screen first, since there's no compass). You rarely need it: heading drift is corrected automatically whenever a wand rests. **Left** and **Right** turn the practice card to the previous or next spell. **Menu** summons or dismisses three demo wizards, for trying it without wands. On a touchscreen: the **Wands up!** button, tap a name tag to swap witch and wizard, tap anywhere else to re-centre, and tap the version label to show a live telemetry panel.
@@ -101,13 +101,79 @@ Settings are passed as launch extras and remembered:
 | `--ez live true` | An always-on display: start at boot, show over the lock screen, keep the wands when another app comes in front. On by default except on a TV. |
 | `--ez pin true` | Screen-pin the app. Without device-owner rights the system may ask to confirm; `adb shell am task lock <task>` (what `portal_live.py` does) pins without asking. |
 | `--ei return 120` | Come back to the front 120 seconds after leaving it, with no computer attached. Off by default, because the app cannot tell an idle home screen from a call. |
-| `--es query "ease=normal"` | Extra page parameters, joined with `&`; `none` clears them. `ease=easy` (the default), `normal` or `strict` sets how forgiving casting is. `voice=off` and `sound=off` silence the speech and the chimes. `grip=7/10` writes the grip sensitivity the official app uses to every wand, for the wand's own spell detection. `kind=wizard` or `kind=mixed` changes what avatars start as (witches by default). `tip=-y` forces which sensor axis is the tip, over the measured default and over anything *Wands up!* found. |
+| `--es query "ease=normal"` | Extra page parameters, joined with `&`; `none` clears them. `ease=easy` (the default), `normal` or `strict` sets how forgiving casting is. `voice=off` and `sound=off` silence the speech and the chimes; `tts` has the device's own text-to-speech say everything instead of the recorded voices. `grip=7/10` writes the grip sensitivity the official app uses to every wand, for the wand's own spell detection. `kind=wizard` or `kind=mixed` changes what avatars start as (witches by default). `tip=-y` forces which sensor axis is the tip, over the measured default and over anything *Wands up!* found. |
 | `--ez listen false` | Do not listen for spell words. `true` (the default, where the build can listen) also gives a listener that has stopped working another try. |
 
 ## Voice
 
-The app speaks through Android's text-to-speech (`Voice.java`); a Portal has an engine built in. It
-only talks while a real wand is in the circle.
+The circle has a cast of seven voices:
+
+- **the teacher**, who names each spell, says how to draw it, gives the hints and runs *Wands up!*;
+- **the herald**, who welcomes each wand by its avatar's name and cheers when a spell from the card
+  is cast;
+- **three witches and two wizards**, one for each avatar, who call out the spells they cast. A
+  newcomer gets a voice nobody of its kind in the circle is using, so three children with three
+  wands hear three different witches.
+
+They are recordings: one short sound file for each of the 498 lines the app can say, in
+`www/voices` (3 MB in all), found through `voices/manifest.json` by the words of the line. The
+lines are fixed, so nothing is synthesised on the device. Anything without a recording is spoken by
+the device's own text-to-speech instead (`Voice.java`; a Portal has an engine built in), which is
+how everything was spoken before: a line added to the page and not yet recorded, a file that will
+not play. `?tts` uses the device's voice for everything, and `voice=off` silences speech. The
+circle only talks while a real wand is in it.
+
+### Making the voices
+
+`tools/make_voices.py` made them with a speech model, [VoxCPM2](https://github.com/OpenBMB/VoxCPM)
+(Apache-2.0). The voices are invented. Each is described in words ("an elderly man with a very
+deep, low bass voice, warm and jolly, like a kindly grandfather"), the model speaks one sentence to
+that description, and that sentence is then the reference every line of that character is spoken
+from. No real person's voice was copied, and none should be.
+
+```bash
+pip install voxcpm            # and its model, openbmb/VoxCPM2 (5 GB), from Hugging Face
+python tools/make_voices.py lines                               # what is said, and by whom
+python tools/make_voices.py design --model DIR --work DIR       # a new reference per voice: new voices
+python tools/make_voices.py speak  --model DIR --work DIR       # every line that has no take yet
+python tools/make_voices.py pack   --work DIR                   # trim, level, encode, write the manifest
+```
+
+The seven references are kept in `tools/voice-refs`. `speak` uses them when the work folder has none,
+so a new or reworded line can be spoken in the voice the circle already has: skip `design`, which
+would invent the cast afresh. The takes themselves are not kept, so `speak` in an empty work folder
+records everything again; `--only teacher` or `--redo` narrows it.
+
+The tool reads the lines out of the page's sources, so a reworded lesson is picked up by the next
+`speak`, and `window.wandCircle.voiceCheck()` in the page lists any line that has no recording. A
+graphics card is not needed: on a 16-core processor a second of speech takes about five seconds to
+make, the whole set under an hour, and `speak --shard 0/3`, `1/3` and `2/3` side by side cut that by
+a third. (`pip install voxcpm` wants its whole demo stack; `--no-deps` plus numpy, transformers,
+einops, inflect, addict, wetext, huggingface-hub, pydantic, tqdm, simplejson, sortedcontainers,
+soundfile, librosa and safetensors is enough to speak.)
+
+What was learnt doing it:
+
+- **Say "low" if you mean low.** The model leans towards high, excitable voices. A "jolly old wizard
+  with a deep, booming voice" whose sample sentence was full of exclamation marks came out at
+  240 Hz, a woman's pitch, and everybody else higher still. Describing the pitch outright and keeping the
+  sample calm put the herald at 88 Hz and the teacher at 189 Hz. Each voice is the take, out of
+  three or four, whose measured pitch suited the character.
+- **Check them with the listener.** Nobody can listen to 498 recordings twice. `export` writes
+  copies the app's own recogniser can be played (see [Listening](#listening)), which says what
+  each line sounds like to a machine. It wrote the 51 full sentences down almost word for word
+  ("NOW TRY LOUMOS DRAW A MOUNTAIN UP THEN DOWN"), and it is how two voices were thrown out: a
+  "little girl" whose spells came back as "laugh", "thank you" and nothing at all, and an
+  excitable young witch not much better. Their replacements were chosen by the same test, and 30
+  lines were recorded a second time and the clearer take kept. A small recogniser spelling
+  made-up words is a rough judge, so this finds the bad recordings, not the best ones; that still
+  takes ears.
+- **The model starts on the first sound.** Its recordings have no silence before the first
+  phoneme. A person does not mind; a recogniser loses the first syllable ("Hooray" is written down
+  as "ray"), which looks exactly like a recording with its beginning cut off. `export` adds the
+  run-in.
+- **The app must not hear itself.** The recogniser picks the spell out of the teacher's "Now try
+  Lumos" as readily as out of a child's, so listening pauses for the length of each recording.
 
 ### Listening
 
@@ -217,7 +283,7 @@ Android WebView has no Web Bluetooth, so the app splits in two:
 | Always on | `BootReceiver.java`, `relay/portal_live.py` | Starts the app after a reboot; from the relay machine, keeps the relay running, the port forwarded and the app in front and pinned. |
 | Casting | `www/caster.js`, `www/spellmatch.js` | Cuts a wand's motion into drawings (it starts when the tip moves and ends when it stops), flattens each onto the plane the caster drew it on, and matches it against the 64 spell shapes: resampled, scaled, turned within a limit, compared by dynamic time warping. Also checks a wand that is still moving for the card's spell. |
 | Practice card | `www/lessons.js`, `www/spell-shapes.js` | The spell to try, the lesson order, the caster's ink over the shape, and the hints. |
-| Voice | `Voice.java`, `www/voice.js`, `www/sounds.js` | Spoken instructions through the device's text-to-speech, matching heard words to spells, and synthesised chimes. |
+| Voice | `www/voice.js`, `www/voices/`, `www/sounds.js`, `Voice.java`, `tools/make_voices.py` | The cast's recorded lines, played one remark at a time; the device's text-to-speech for anything unrecorded; matching heard words to spells; synthesised chimes. |
 | Listening | `Ears.java`, `EarsService.java`, `src/speech/…/Listener.java`, `tools/` | A keyword model on the device, in a process of its own, that reports the spell or command it hears. `src/nospeech` holds the stand-in for a build without the speech library. |
 | Motion | `www/tracker.js`, `www/orientation.js`, `www/ritual.js` | Per-wand fusion with web-wand's Mahony filter, the sensor alignment (measured, and checked by *Wands up!*), each gyro's resting offset, and re-centring. |
 | Scene | `www/stage.js`, `www/avatar.js`, `www/app.js` | three.js stone circle, avatars, IK, particle spells, HUD. |
@@ -226,7 +292,7 @@ Android WebView has no Web Bluetooth, so the app splits in two:
 
 ## Credits
 
-The wand protocol comes from community reverse-engineering, mainly [eigger/hass-magic-caster-wand](https://github.com/eigger/hass-magic-caster-wand) (MIT), by way of [web-wand](https://github.com/rayhe/web-wand). The avatars, names and scene are original.
+The wand protocol comes from community reverse-engineering, mainly [eigger/hass-magic-caster-wand](https://github.com/eigger/hass-magic-caster-wand) (MIT), by way of [web-wand](https://github.com/rayhe/web-wand). The avatars, names and scene are original. The voices were made with [VoxCPM2](https://github.com/OpenBMB/VoxCPM) (OpenBMB, Apache-2.0) from written descriptions; they are nobody's.
 
 This is an unofficial fan project, not affiliated with or endorsed by Warner Bros., Wizarding World or the wand's makers. Harry Potter is a trademark of Warner Bros. Entertainment Inc.
 

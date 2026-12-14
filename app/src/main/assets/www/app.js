@@ -5,7 +5,7 @@
 // Menu on the remote, demo wands stand in, using web-wand's packet-level demo.
 
 import { Stage } from './stage.js';
-import { Avatar, designFor } from './avatar.js';
+import { Avatar, WITCH_NAMES, WIZARD_NAMES, designFor, hashString } from './avatar.js';
 import { NativeWand, bridge, hexToBytes, nativeTransport, nullTransport } from './native-wand.js';
 import { startRelay } from './relay.js';
 import { MotionTracker, alignment, bodyToRaw, recall, remember, tipSource } from './tracker.js';
@@ -15,8 +15,8 @@ import { Macro, LED, BUTTON_SENSITIVITY } from './wand.js';
 import { castFromPolylines, startDemo } from './demo.js';
 import { EASE, StrokeCatcher, closeEnough, joined, judge, judgeLive } from './caster.js';
 import { spellKey, spellName, spellOutline } from './spellmatch.js';
-import { TIPS, renderShape, shapeFor, startLessons } from './lessons.js';
-import { listenInBrowser, say, spellInWords, voiceWhen } from './voice.js';
+import { LESSONS, TIPS, renderShape, shapeFor, startLessons } from './lessons.js';
+import { LINES, castersFor, listenInBrowser, recorded, say, spellInWords, voiceWhen } from './voice.js';
 import { SPELL_SHAPES } from './spell-shapes.js';
 import { chime } from './sounds.js';
 
@@ -54,10 +54,72 @@ function introduce(lesson, { asked = false } = {}) {
   lastProgressAt = performance.now();
   if (ritual?.active) return; // the card is covered; it is introduced when the wands are ready
   if (asked) chime('page');
-  say(`${asked ? '' : 'Now try '}${spellName(lesson.key)}. ${lesson.say}`, { now: asked });
+  say(introLine(lesson, asked), { now: asked });
 }
 
-const CHEERS = ['Yes!', 'Brilliant!', 'You did it!', 'Wow!', 'Amazing!', 'Magic!'];
+/**
+ * What the teacher says about a spell. The lessons are recorded whole ("Now
+ * try Lumos. Draw a mountain."); a spell somebody asked for by name is its
+ * name, then how to draw it.
+ */
+function introLine(lesson, asked = false) {
+  const name = spellName(lesson.key);
+  const taught = LESSONS.some((l) => l.key === lesson.key);
+  return taught && !asked ? `Now try ${name}. ${lesson.say}` : [`${name}.`, lesson.say];
+}
+
+// Said by the herald, after the caster has called out the spell.
+const CHEERS = ['Yes!', 'Brilliant!', 'You did it!', 'Wow!', 'Amazing!', 'Magic!', 'Wonderful!', 'Well done!', 'Splendid!', 'Hooray!'];
+
+/**
+ * The voice a witch or wizard calls out spells in. There are a few of each;
+ * a newcomer gets one that nobody of its kind in the circle is using yet,
+ * where there are enough to go round, and keeps it.
+ */
+function casterVoice(player) {
+  const choices = castersFor(player.design.kind);
+  if (!choices.length) return null; // no recordings: the device's own voice says it
+  if (choices.includes(player.voiceName)) return player.voiceName;
+  const used = (voice) => [...players.values()].filter((p) => p !== player && p.voiceName === voice).length;
+  const first = hashString(player.wand.name) % choices.length;
+  let best = null;
+  for (let i = 0; i < choices.length; i++) {
+    const voice = choices[(first + i) % choices.length];
+    if (best === null || used(voice) < used(best)) best = voice;
+  }
+  player.voiceName = best;
+  return best;
+}
+
+/** Every line the circle can say, and who says it. */
+function spokenLines() {
+  const lines = [];
+  const add = (voice, text) => lines.push({ voice, text });
+  for (const lesson of LESSONS) {
+    add('teacher', `Now try ${spellName(lesson.key)}. ${lesson.say}`);
+    add('teacher', lesson.say);
+  }
+  for (const key of Object.keys(SPELL_SHAPES)) add('teacher', `${spellName(key)}.`);
+  for (const line of Object.values(LINES)) add('teacher', line);
+  for (const tip of Object.values(TIPS)) add('teacher', tip.say);
+  for (const cheer of CHEERS) add('herald', cheer);
+  for (const name of [...WITCH_NAMES, ...WIZARD_NAMES]) {
+    add('herald', `Welcome, ${name}!`);
+    add('herald', `Hello, ${name}!`);
+  }
+  for (const kind of ['witch', 'wizard']) {
+    for (const voice of castersFor(kind)) {
+      for (const key of Object.keys(SPELL_SHAPES)) add(voice, `${spellName(key)}!`);
+    }
+  }
+  return lines;
+}
+
+/** For checking the recordings against the app: how many lines there are, and which have none. */
+function voiceCheck() {
+  const lines = spokenLines();
+  return { lines: lines.length, missing: lines.filter((l) => !recorded(l.voice, l.text)) };
+}
 
 // Lights and buzz answered on the wand itself, from web-wand.
 const EFFECTS = {
@@ -126,6 +188,7 @@ class Player {
     this.stars = 0; // spells from the card this wizard got
     this.wonRound = -1;
     this.lastSpell = null;
+    this.voiceName = null; // which caster's voice calls out its spells (see casterVoice)
     this.lastCast = { key: null, at: -1e9 };
     this.verdict = null; // what the last drawing was taken for (telemetry)
     this.lastDrawing = null; // the drawing before this one, if it came to nothing
@@ -174,8 +237,8 @@ class Player {
     this.renderTag();
     if (!demo) {
       chime('join');
-      say(`Welcome, ${this.design.name.split(' ')[0]}!`, { now: true });
-      say(`Try ${spellName(lessons.aim)}. ${lessons.lesson.say}`);
+      say([['herald', `Welcome, ${this.design.name.split(' ')[0]}!`]], { now: true });
+      say(introLine(lessons.lesson));
       lastProgressAt = performance.now();
     }
   }
@@ -229,7 +292,7 @@ class Player {
     this.avatar.restyle(this.design);
     stage.joinFx(this.avatar);
     chime('page');
-    say(`Hello, ${this.design.name.split(' ')[0]}!`, { now: true });
+    say([['herald', `Hello, ${this.design.name.split(' ')[0]}!`]], { now: true });
   }
 
   /** The wand recognised a spell by itself (all four pads were held). */
@@ -314,10 +377,11 @@ class Player {
       }
       lessons.won(this.design.name.split(' ')[0]);
       chime('win');
-      say(`${CHEERS[this.spells % CHEERS.length]} ${name}!`, { now: true });
+      // The caster calls the spell; the herald cheers.
+      say([[() => casterVoice(this), `${name}!`], ['herald', CHEERS[this.spells % CHEERS.length]]], { now: true });
     } else {
       chime('cast');
-      say(`${name}!`, { quietFor: 1200 });
+      say([[() => casterVoice(this), `${name}!`]], { quietFor: 1200 });
     }
   }
 
@@ -603,7 +667,7 @@ ritual = startRitual($('#ritual'), {
     lastProgressAt = performance.now();
     renderStatus();
     if (changed) toast('The wands were the other way round. Fixed, and remembered.');
-    say('Ready!', { now: true });
+    say(LINES.ready, { now: true });
     lessons.skip(0); // show the card again and say what is on it
   },
 });
@@ -844,7 +908,7 @@ stage.onFrame((dt) => {
 setInterval(() => { for (const p of players.values()) p.watchdog(); }, 2000);
 
 // For poking at from chrome://inspect (adb) or a desktop devtools console.
-window.wandCircle = { stage, players, lessons, heard, ritual };
+window.wandCircle = { stage, players, lessons, heard, ritual, voiceCheck };
 listenInBrowser(heard);
 
 // A card nobody has got for a while: say how to draw it again.

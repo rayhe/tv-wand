@@ -19,6 +19,7 @@
 
 import { eulerOf } from './orientation.js';
 import { alignment, setTip, tipSource } from './tracker.js';
+import { LINES } from './voice.js';
 
 const NEAR_UP = 0.84; // cos 33°: pointing at the ceiling, give or take
 const SURE_UP = 0.9; // cos 26°: what it takes to vote against the setting in use
@@ -102,7 +103,7 @@ export function startRitual(root, { wands, say, chime, onLock = () => {}, onPhas
     deadline = now + (next === 'up' ? UP_MS : AIM_MS);
     remindAt = now + REMIND_MS;
     chime('page');
-    say(next === 'up' ? 'Wands up! Point your wand at the ceiling.' : 'Now point your wand at the screen.', { now: true });
+    say(next === 'up' ? LINES.wandsUp : LINES.toScreen, { now: true });
   }
 
   function got(player, now) {
@@ -191,7 +192,7 @@ export function startRitual(root, { wands, say, chime, onLock = () => {}, onPhas
       if (waiting.size && now < deadline) {
         if (now >= remindAt) {
           remindAt = now + REMIND_MS;
-          say(phase === 'up' ? 'Point your wand straight up, and hold it still.' : 'Point at the screen, and hold it still.');
+          say(phase === 'up' ? LINES.holdUp : LINES.holdScreen);
         }
         return;
       }

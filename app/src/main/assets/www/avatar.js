@@ -20,9 +20,9 @@ const ROBES = [
 const HAIR = [0x1b1b1b, 0x5a3420, 0xa0522d, 0xd8b26a, 0xcfcfd8, 0x7a3fb0, 0xb03a2e, 0x2a4fa0];
 const BEARD = [0xf2f2f2, 0xb8b8b8, 0x6a4024, 0x9a6a35, 0x2a2a2a];
 
-const WITCH_NAMES = ['Morwenna', 'Elspeth', 'Isolde', 'Briallen', 'Seraphine', 'Tamsin', 'Wren', 'Odalys',
+export const WITCH_NAMES = ['Morwenna', 'Elspeth', 'Isolde', 'Briallen', 'Seraphine', 'Tamsin', 'Wren', 'Odalys',
   'Marigold', 'Ysolde', 'Calla', 'Rosalind', 'Nerys', 'Ottilie', 'Saffi', 'Liesel'];
-const WIZARD_NAMES = ['Alaric', 'Bartholomew', 'Caspian', 'Ignatius', 'Osric', 'Peregrine', 'Thaddeus', 'Barnaby',
+export const WIZARD_NAMES = ['Alaric', 'Bartholomew', 'Caspian', 'Ignatius', 'Osric', 'Peregrine', 'Thaddeus', 'Barnaby',
   'Fenwick', 'Leopold', 'Mordecai', 'Silas', 'Ambrose', 'Evander', 'Hollis', 'Quillon'];
 const EPITHETS = ['the Bright', 'of the Hollow', 'Starweaver', 'Moonwhisper', 'the Wise', 'Emberheart',
   'Thornwood', 'Mistvale', 'the Bold', 'Quickfinger', 'Silverleaf', 'Stormcaller', 'Duskmantle', 'of the Fen',

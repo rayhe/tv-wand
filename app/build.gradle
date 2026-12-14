@@ -16,8 +16,8 @@ android {
         applicationId 'io.github.rayhe.tvwand'
         minSdk 26
         targetSdk 35
-        versionCode 4
-        versionName '0.4.0'
+        versionCode 5
+        versionName '0.5.0'
         ndk {
             // The speech library also comes for x86; TVs and Portals are ARM.
             abiFilters 'arm64-v8a', 'armeabi-v7a'
