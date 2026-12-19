@@ -8,7 +8,7 @@ One command for an always-on wand display:
 It does three things, and keeps doing them until stopped (Ctrl+C):
 
   * runs the wand relay, so this machine's Bluetooth listens for wands
-    (restarted if it ever exits);
+    (restarted if it ever exits, or stops answering);
   * forwards the relay's port to the Portal over the USB cable (adb reverse),
     so the app reaches it at ws://127.0.0.1 and no Wi-Fi address has to stay put;
   * keeps the app on screen: started if it is not running, brought back when
@@ -40,6 +40,8 @@ APP = "io.github.rayhe.tvwand"
 ACTIVITY = APP + "/.MainActivity"
 HERE = os.path.dirname(os.path.abspath(__file__))
 RELEASED = os.path.join(HERE, ".released")  # present while the Portal has been given back
+HEARTBEAT = os.path.join(HERE, ".heartbeat")  # touched by the relay every 10 s while it is working
+STALE = 90  # seconds without a heartbeat before the relay is taken to have hung
 
 # Whatever is in front, the circle only takes the screen back from the Portal's
 # own idle screens. A call, the settings app or anything else somebody opened on
@@ -147,16 +149,31 @@ class Relay:
     """The wand relay as a child process, started again whenever it stops."""
 
     def __init__(self, port, extra):
-        self.cmd = [sys.executable, "-u", os.path.join(HERE, "wand_relay.py"), "--port", str(port)] + extra
+        self.cmd = [sys.executable, "-u", os.path.join(HERE, "wand_relay.py"), "--port", str(port),
+                    "--heartbeat", HEARTBEAT, "--log", os.path.join(HERE, "wand_relay.log")] + extra
         self.proc = None
+        self.started = 0.0
         self.wait_until = 0.0
         self.backoff = 2.0
 
+    def hung(self):
+        """Running, but its heartbeat has stopped: a Bluetooth call has taken the whole relay with it."""
+        if time.monotonic() - self.started < STALE:
+            return False  # give it time to start
+        try:
+            return time.time() - os.path.getmtime(HEARTBEAT) > STALE
+        except OSError:
+            return True
+
     def keep(self):
-        if self.proc is not None and self.proc.poll() is None:
-            self.backoff = 2.0
-            return
         now = time.monotonic()
+        if self.proc is not None and self.proc.poll() is None:
+            if not self.hung():
+                if now - self.started > 120:
+                    self.backoff = 2.0
+                return
+            say("the relay has stopped answering; stopping it")
+            self.stop()
         if self.proc is not None:
             say("the relay stopped (exit %s); starting it again in %.0f s" % (self.proc.returncode, self.backoff))
             self.proc = None
@@ -165,6 +182,7 @@ class Relay:
         if now < self.wait_until:
             return
         say("starting the wand relay")
+        self.started = now
         self.proc = subprocess.Popen(self.cmd)
 
     def stop(self):

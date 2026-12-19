@@ -78,6 +78,13 @@ using the Portal for something else on purpose (a call, Settings) is left alone 
   cannot join the circle on a TV at the same time.
 - To have it start with Windows, put a shortcut to `pythonw relay\portal_live.py` in the Startup
   folder (`shell:startup`).
+- The relay is built not to need looking after. Every Bluetooth call has a deadline, so a call
+  that never returns costs one attempt and not the wand (one such call once left two wands marked
+  "connecting", and ignored, for two days). `portal_live.py` starts the relay again if it exits or
+  if its heartbeat stops, and the relay stops itself once a day, when no wand is in use, to be
+  started fresh. A wand that announces itself but never answers is tried at every advert, and
+  after five failures the circle says it may need charging. The log is kept in
+  `relay/wand_relay.log`; `python relay/test_relay.py` replays the faults with fake wands.
 
 ### Without USB
 
