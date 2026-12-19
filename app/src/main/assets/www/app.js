@@ -5,11 +5,20 @@
 // Menu on the remote, demo wands stand in, using web-wand's packet-level demo.
 
 import { Stage } from './stage.js';
-import { Avatar, designFor } from './avatar.js';
+import { Avatar, WITCH_NAMES, WIZARD_NAMES, designFor, hashString } from './avatar.js';
 import { NativeWand, bridge, hexToBytes, nativeTransport, nullTransport } from './native-wand.js';
-import { MotionTracker } from './tracker.js';
-import { Macro, LED } from './wand.js';
-import { startDemo } from './demo.js';
+import { startRelay } from './relay.js';
+import { MotionTracker, alignment, bodyToRaw, recall, remember, tipSource } from './tracker.js';
+import { startRitual } from './ritual.js';
+import { eulerOf } from './orientation.js';
+import { Macro, LED, BUTTON_SENSITIVITY } from './wand.js';
+import { castFromPolylines, startDemo } from './demo.js';
+import { EASE, StrokeCatcher, closeEnough, joined, judge, judgeLive } from './caster.js';
+import { spellKey, spellName, spellOutline } from './spellmatch.js';
+import { LESSONS, TIPS, renderShape, shapeFor, startLessons } from './lessons.js';
+import { LINES, castersFor, listenInBrowser, recorded, say, spellInWords, voiceWhen } from './voice.js';
+import { SPELL_SHAPES } from './spell-shapes.js';
+import { chime } from './sounds.js';
 
 const $ = (s) => document.querySelector(s);
 const hex6 = (n) => n.toString(16).padStart(6, '0');
@@ -18,7 +27,99 @@ const stage = new Stage($('#stage'));
 const players = new Map(); // id -> Player
 const departing = new Set(); // players whose avatar is still animating out
 const connecting = new Map(); // id -> name, found but not ready yet
-let problem = null; // a native status that needs the viewer's attention
+// What each source of wands (this device's Bluetooth, the relay) last said was
+// wrong with it. A source that is working clears its own entry.
+const trouble = new Map();
+let wandTransport = nativeTransport; // replaced by the relay when one is configured
+const params = new URLSearchParams(location.search);
+const relayUrl = params.get('relay'); // ws://host:port (or several, comma-separated), or null
+// Grip sensitivity to write to every wand, e.g. ?grip=7/10 (what the official
+// app writes). Off by default: a wand whose grip already works is left alone.
+const gripPreset = BUTTON_SENSITIVITY[params.get('grip')] ? params.get('grip') : null;
+// How forgiving spell casting is: ?ease=easy (the default, for small children),
+// normal, or strict.
+const easeName = EASE[params.get('ease')] ? params.get('ease') : 'easy';
+const ease = EASE[easeName];
+// Witches or wizards: ?kind=witch (the default), wizard, or mixed (decided by
+// each wand's name). Tapping a name tag swaps that one, and the wand keeps it.
+const defaultKind = params.get('kind') === 'wizard' ? 'wizard' : params.get('kind') === 'mixed' ? null : 'witch';
+let lastProgressAt = performance.now(); // when a spell was last cast or the card last turned
+let ritual = null; // "Wands up!" (ritual.js), made below
+const lessons = startLessons($('#lesson'), { onLesson: introduce });
+// The circle only talks when somebody real is holding a wand.
+voiceWhen(() => [...players.values()].some((p) => !p.demo));
+
+/** Say what the card now shows and how to draw it. */
+function introduce(lesson, { asked = false } = {}) {
+  lastProgressAt = performance.now();
+  if (ritual?.active) return; // the card is covered; it is introduced when the wands are ready
+  if (asked) chime('page');
+  say(introLine(lesson, asked), { now: asked });
+}
+
+/**
+ * What the teacher says about a spell. The lessons are recorded whole ("Now
+ * try Lumos. Draw a mountain."); a spell somebody asked for by name is its
+ * name, then how to draw it.
+ */
+function introLine(lesson, asked = false) {
+  const name = spellName(lesson.key);
+  const taught = LESSONS.some((l) => l.key === lesson.key);
+  return taught && !asked ? `Now try ${name}. ${lesson.say}` : [`${name}.`, lesson.say];
+}
+
+// Said by the herald, after the caster has called out the spell.
+const CHEERS = ['Yes!', 'Brilliant!', 'You did it!', 'Wow!', 'Amazing!', 'Magic!', 'Wonderful!', 'Well done!', 'Splendid!', 'Hooray!'];
+
+/**
+ * The voice a witch or wizard calls out spells in. There are a few of each;
+ * a newcomer gets one that nobody of its kind in the circle is using yet,
+ * where there are enough to go round, and keeps it.
+ */
+function casterVoice(player) {
+  const choices = castersFor(player.design.kind);
+  if (!choices.length) return null; // no recordings: the device's own voice says it
+  if (choices.includes(player.voiceName)) return player.voiceName;
+  const used = (voice) => [...players.values()].filter((p) => p !== player && p.voiceName === voice).length;
+  const first = hashString(player.wand.name) % choices.length;
+  let best = null;
+  for (let i = 0; i < choices.length; i++) {
+    const voice = choices[(first + i) % choices.length];
+    if (best === null || used(voice) < used(best)) best = voice;
+  }
+  player.voiceName = best;
+  return best;
+}
+
+/** Every line the circle can say, and who says it. */
+function spokenLines() {
+  const lines = [];
+  const add = (voice, text) => lines.push({ voice, text });
+  for (const lesson of LESSONS) {
+    add('teacher', `Now try ${spellName(lesson.key)}. ${lesson.say}`);
+    add('teacher', lesson.say);
+  }
+  for (const key of Object.keys(SPELL_SHAPES)) add('teacher', `${spellName(key)}.`);
+  for (const line of Object.values(LINES)) add('teacher', line);
+  for (const tip of Object.values(TIPS)) add('teacher', tip.say);
+  for (const cheer of CHEERS) add('herald', cheer);
+  for (const name of [...WITCH_NAMES, ...WIZARD_NAMES]) {
+    add('herald', `Welcome, ${name}!`);
+    add('herald', `Hello, ${name}!`);
+  }
+  for (const kind of ['witch', 'wizard']) {
+    for (const voice of castersFor(kind)) {
+      for (const key of Object.keys(SPELL_SHAPES)) add(voice, `${spellName(key)}!`);
+    }
+  }
+  return lines;
+}
+
+/** For checking the recordings against the app: how many lines there are, and which have none. */
+function voiceCheck() {
+  const lines = spokenLines();
+  return { lines: lines.length, missing: lines.filter((l) => !recorded(l.voice, l.text)) };
+}
 
 // Lights and buzz answered on the wand itself, from web-wand.
 const EFFECTS = {
@@ -47,45 +148,126 @@ const DEFAULT_EFFECT = () => new Macro().buzz(200).ledHex(LED.TIP, '00ff00', 300
 const HOLD_POSE_MS = 20_000;
 const IMU_RESTART_MS = 6_000;
 
+// After a cast, the same wizard's next drawing is the follow-through, not a failed try.
+const AFTER_CAST_MS = 2500;
+const PEEK_EVERY_MS = 180; // how often a wand that is still moving is checked for the card's spell
+const PEEK_BACK_MS = 3500; // and how far back that check looks
+const INK_KEEP = 900; // points of a drawing kept for showing (about five radians of waving)
+const INK_SHOW = 160; // and how many of them are plotted
+
+/** A long list of points, thinned to its recent part for drawing on the card. */
+function thin(points) {
+  const from = Math.max(0, points.length - INK_KEEP);
+  const step = Math.max(1, Math.ceil((points.length - from) / INK_SHOW));
+  const out = [];
+  for (let i = from; i < points.length; i += step) out.push(points[i]);
+  out.push(points[points.length - 1]);
+  return out;
+}
+
 class Player {
-  constructor(wand, { demo = false } = {}) {
+  constructor(wand, { demo = false, design = null } = {}) {
     this.wand = wand;
     this.demo = demo;
-    this.design = designFor(wand.name);
+    // A demo wizard, or one of the relay's pretend wands: nobody is holding it.
+    this.pretend = demo || /^MCW-SIM/.test(wand.name);
+    this.design = design ?? designFor(wand.name);
+    this.colour = '#' + hex6(this.design.trim);
     this.avatar = new Avatar(this.design);
-    this.tracker = new MotionTracker(demo ? null : wand.name);
+    this.tracker = new MotionTracker(this.pretend ? null : wand.name);
+    this.moved = false; // has anybody picked it up yet
+    this.movedAt = -Infinity; // when it was last in somebody's hand
+    this.catcher = new StrokeCatcher();
     this.info = {};
     this.battery = null;
     this.restartingImu = false;
     this.banners = new Set();
+    this.grip = 0; // bit per grip pad touched
+    this.thresholds = null; // grip sensitivity as read back from the wand
+    this.spells = 0;
+    this.stars = 0; // spells from the card this wizard got
+    this.wonRound = -1;
+    this.lastSpell = null;
+    this.voiceName = null; // which caster's voice calls out its spells (see casterVoice)
+    this.lastCast = { key: null, at: -1e9 };
+    this.verdict = null; // what the last drawing was taken for (telemetry)
+    this.lastDrawing = null; // the drawing before this one, if it came to nothing
+    this.ink = []; // the drawing in progress
+    this.inkDirty = false;
+    this.peekedAt = 0;
+    this.matchMs = 0; // what one look for the card's spell costs, smoothed (telemetry)
 
     this.tag = document.createElement('div');
     this.tag.className = 'tag';
-    this.tag.style.setProperty('--trim', '#' + hex6(this.design.trim));
-    this.tag.innerHTML = '<div class="tag-name"></div><div class="tag-sub"></div>';
+    this.tag.style.setProperty('--trim', this.colour);
+    this.tag.innerHTML = '<div class="tag-name"></div><div class="tag-stars"></div><div class="tag-sub"></div>';
     this.tag.querySelector('.tag-name').textContent = this.design.name;
+    this.tag.addEventListener('click', () => this.swapKind());
     $('#tags').append(this.tag);
 
-    wand.addEventListener('imu', (e) => this.tracker.push(e.detail.samples));
-    wand.addEventListener('buttons', (e) => { this.avatar.casting = e.detail.all; });
-    wand.addEventListener('spell', (e) => this.onSpell(e.detail.name));
+    this.tracker.onSample = (t, q, speed, yawOffset) => this.catcher.sample(t, q, speed, yawOffset);
+    this.catcher.onStart = () => {
+      this.ink = [];
+      this.avatar.casting = true;
+      this.tag.classList.add('casting');
+    };
+    this.catcher.onMove = (point) => {
+      this.ink.push(point);
+      this.inkDirty = true;
+    };
+    this.catcher.onEnd = (drawing) => this.onDrawing(drawing);
+
+    wand.addEventListener('imu', (e) => {
+      this.tracker.push(e.detail.samples);
+      // Picked up: a wand lying on a table turns at nothing like this rate.
+      if (this.tracker.steady > 0.8) this.movedAt = performance.now();
+      if (!this.moved && this.tracker.steady > 0.8) {
+        this.moved = true;
+        wandIsMoving(this);
+      }
+    });
+    wand.addEventListener('buttons', (e) => this.onButtons(e.detail));
+    wand.addEventListener('thresholds', (e) => { this.thresholds = e.detail.values; });
+    wand.addEventListener('spell', (e) => this.onWandSpell(e.detail.name));
     wand.addEventListener('battery', (e) => { this.battery = e.detail; this.renderTag(); });
-    wand.addEventListener('info', (e) => { this.info = e.detail; this.renderTag(); });
+    wand.addEventListener('info', (e) => { this.info = e.detail; this.renderTag(); dropDuplicate(this); });
     wand.addEventListener('connect', () => this.greet());
 
     stage.add(this.avatar);
     this.renderTag();
+    if (!demo) {
+      chime('join');
+      say([['herald', `Welcome, ${this.design.name.split(' ')[0]}!`]], { now: true });
+      say(introLine(lessons.lesson));
+      lastProgressAt = performance.now();
+    }
   }
 
   async greet() {
     if (this.demo) return;
-    // Light the wand in its avatar's colour, so everyone can tell which one is theirs.
+    // Colour the wand up in its avatar's colour, tip to pommel, so everyone can
+    // see which one is theirs; then start the IMU stream.
+    const colour = hex6(this.design.trim);
+    const raise = new Macro().clear().buzz(120);
+    [LED.TIP, LED.MID_UPPER, LED.MID_LOWER, LED.POMMEL].forEach((group, i) => {
+      raise.ledHex(group, colour, 2200 - i * 200).delay(140);
+    });
     try {
-      await this.wand.runMacro(new Macro().buzz(120).ledHex(LED.TIP, hex6(this.design.trim), 1500).delay(1500).clear());
+      await this.wand.runMacro(raise.delay(1200).clear());
       await this.wand.startImu();
-    } catch {
-      // Dropped while greeting; the disconnect event tidies up.
+      // The wand's own spell detection needs the grip: write the sensitivity if
+      // one was asked for, otherwise just read it back for telemetry.
+      if (gripPreset) await this.wand.setButtonSensitivity(gripPreset);
+      else await this.wand.readButtonThresholds();
+    } catch (err) {
+      console.log(`greet failed for ${this.design.name}: ${err}`);
     }
+  }
+
+  /** The grip pads. Casting does not need them; holding them just says "I mean it". */
+  onButtons({ mask }) {
+    this.grip = mask & 0x0f;
+    this.catcher.setPads(mask);
   }
 
   renderTag() {
@@ -95,20 +277,134 @@ class Player {
     else parts.push(this.wand.name);
     if (this.battery) parts.push(this.battery.state === 'charging' ? 'Charging' : `${this.battery.level}%`);
     this.tag.querySelector('.tag-sub').textContent = parts.join(' · ');
+    this.tag.querySelector('.tag-stars').textContent = '★'.repeat(Math.min(this.stars, 8)) + (this.stars > 8 ? ` ${this.stars}` : '');
     this.tag.classList.toggle('low', this.battery?.state === 'low' || this.battery?.state === 'critical');
   }
 
-  onSpell(name) {
+  /** Witch or wizard: tapping the name tag swaps this one, and the wand keeps it. */
+  swapKind() {
+    const kind = this.design.kind === 'witch' ? 'wizard' : 'witch';
+    if (!this.demo) remember(`kind:${this.wand.name}`, kind);
+    this.design = freshDesign(this.wand.name, kind, this);
+    this.colour = '#' + hex6(this.design.trim);
+    this.tag.style.setProperty('--trim', this.colour);
+    this.tag.querySelector('.tag-name').textContent = this.design.name;
+    this.avatar.restyle(this.design);
+    stage.joinFx(this.avatar);
+    chime('page');
+    say([['herald', `Hello, ${this.design.name.split(' ')[0]}!`]], { now: true });
+  }
+
+  /** The wand recognised a spell by itself (all four pads were held). */
+  onWandSpell(name) {
+    if (ritual.active) return;
+    const key = spellKey(name);
+    this.cast(key, { aimed: key === lessons.aim, name: shapeFor(name)?.name ?? name.replace(/_/g, ' ') });
+  }
+
+  /** Is the card's spell at the end of what this wand has drawn so far? */
+  peek() {
+    if (ritual.active) return;
+    const began = performance.now();
+    const found = judgeLive(this.catcher.peek(PEEK_BACK_MS), lessons.aim, ease);
+    this.matchMs += (performance.now() - began - this.matchMs) * 0.1;
+    if (!found) return;
+    this.verdict = found;
+    lessons.settle(this, this.colour, found.points, 'cast');
+    this.catcher.cut();
+    this.ink = [];
+    this.lastDrawing = null;
+    this.cast(found.key, { aimed: true });
+  }
+
+  /** The wand stopped: what was that? */
+  onDrawing(drawing) {
+    this.avatar.casting = false;
+    this.tag.classList.remove('casting');
+    const followThrough = performance.now() - this.lastCast.at < AFTER_CAST_MS;
+    if (!drawing || ritual.active) {
+      lessons.settle(this, this.colour, null, 'none');
+      return;
+    }
+    let result = judge(drawing, lessons.aim, ease);
+    // A pause at a corner splits one spell into two drawings: try the two as one.
+    if (result.verdict !== 'cast' && closeEnough(this.lastDrawing, drawing)) {
+      const whole = joined(this.lastDrawing, drawing);
+      const together = judge(whole, lessons.aim, ease);
+      if (together.verdict === 'cast' || (together.verdict === 'nearly' && result.verdict === 'none')) {
+        result = together;
+        drawing = whole;
+      }
+    }
+    this.lastDrawing = result.verdict === 'cast' ? null : drawing;
+    this.verdict = result;
+    if (result.verdict === 'cast') {
+      lessons.settle(this, this.colour, drawing.points, result.aimed ? 'cast' : 'none');
+      this.cast(result.key, { aimed: result.aimed });
+    } else if (followThrough) {
+      lessons.settle(this, this.colour, null, 'none');
+    } else if (result.verdict === 'nearly') {
+      lessons.settle(this, this.colour, drawing.points, 'nearly');
+      lessons.nearly(result.tip);
+      chime('nearly');
+      say(TIPS[result.tip].say, { every: 9000, quietFor: 2500 });
+    } else {
+      lessons.settle(this, this.colour, null, 'none');
+      if (result.tip) {
+        lessons.nearly(result.tip);
+        say(TIPS[result.tip].say, { every: 12_000, quietFor: 4000 });
+      }
+    }
+  }
+
+  cast(key, { aimed = false, name = spellName(key) } = {}) {
+    const now = performance.now();
+    // The wand and the app can both recognise the same drawing: one cast, not two.
+    if (this.lastCast.key === key && now - this.lastCast.at < AFTER_CAST_MS) return;
+    this.lastCast = { key, at: now };
+    lastProgressAt = now;
+    this.spells++;
+    this.lastSpell = name;
     stage.spell(this.avatar, name);
     showBanner(this, name);
     if (!this.demo) this.wand.runMacro((EFFECTS[name.toLowerCase()] || DEFAULT_EFFECT)()).catch(() => {});
+    if (aimed && key === lessons.aim) {
+      if (this.wonRound !== lessons.round) {
+        this.wonRound = lessons.round;
+        this.stars++;
+        this.renderTag();
+        stage.celebrate(this.avatar);
+      }
+      lessons.won(this.design.name.split(' ')[0]);
+      chime('win');
+      // The caster calls the spell; the herald cheers.
+      say([[() => casterVoice(this), `${name}!`], ['herald', CHEERS[this.spells % CHEERS.length]]], { now: true });
+    } else {
+      chime('cast');
+      say([[() => casterVoice(this), `${name}!`]], { quietFor: 1200 });
+    }
   }
 
   frame(dt) {
     const t = this.tracker;
     const holding = t.filter.ready && performance.now() - t.lastSampleAt < HOLD_POSE_MS;
     this.avatar.update(dt, holding ? t.q : null);
-    if (this.avatar.casting) stage.trail(this.avatar);
+    // The character faces the viewer and leans a little into where the wand points.
+    this.avatar.yawHint = t.filter.ready ? eulerOf(t.q).yaw : 0;
+    if (this.catcher.drawing) {
+      stage.trail(this.avatar);
+      if (this.inkDirty) {
+        this.inkDirty = false;
+        lessons.ink(this, this.colour, thin(this.ink));
+      }
+      const now = performance.now();
+      if (now - this.peekedAt >= PEEK_EVERY_MS) {
+        this.peekedAt = now;
+        this.peek();
+      }
+    } else {
+      stage.trailEnd(this.avatar);
+    }
 
     const p = stage.project(this.avatar.tagAnchor());
     if (p) this.tag.style.transform = `translate(${p.x.toFixed(1)}px, ${p.y.toFixed(1)}px) translate(-50%, -100%)`;
@@ -136,7 +432,9 @@ class Player {
   }
 
   leave() {
+    ritual.leave(this);
     stage.remove(this.avatar);
+    lessons.settle(this, this.colour, null, 'none');
     this.tag.classList.add('gone');
     setTimeout(() => this.tag.remove(), 900);
     this.demoCtl?.stop();
@@ -149,8 +447,10 @@ class Player {
 function showBanner(player, name) {
   const el = document.createElement('div');
   el.className = 'banner';
-  el.style.setProperty('--trim', '#' + hex6(player.design.trim));
-  el.textContent = name.replace(/\b\w/g, (c) => c.toUpperCase()) + '!';
+  el.style.setProperty('--trim', player.colour);
+  const shape = shapeFor(name);
+  if (shape) el.append(renderShape(shape));
+  el.append(name.replace(/\b\w/g, (c) => c.toUpperCase()) + '!');
   $('#banners').append(el);
   player.banners.add(el);
   player.placeBanners();
@@ -173,28 +473,73 @@ function renderStatus() {
   const n = players.size;
   const main = $('#status-main');
   const sub = $('#status-sub');
-  if (problem) {
+  const problem = trouble.size ? [...trouble.values()][0] : null;
+  if (problem && n === 0) {
     main.textContent = problem;
     sub.textContent = '';
   } else if (n === 0) {
     main.textContent = connecting.size ? `Summoning ${[...connecting.values()].join(', ')}…` : 'Wake a wand to join the circle';
     sub.textContent = 'Give it a flick or squeeze the grip. Wands connect by themselves.';
+  } else if (ritual?.active) {
+    main.textContent = ritual.phase === 'up' ? 'Wands up! Point at the ceiling' : 'Now point at the screen';
+    sub.textContent = 'Hold it still until your name lights up';
   } else {
-    main.textContent = `${n} ${n === 1 ? 'wand' : 'wands'} in the circle`;
+    main.textContent = 'Draw the shape with your wand, then freeze!';
     sub.textContent = connecting.size
       ? `Summoning ${[...connecting.values()].join(', ')}…`
-      : 'Wake another wand to join  ·  Point at the TV and press OK to re-centre';
+      : problem || `${n} ${n === 1 ? 'wand' : 'wands'} in the circle  ·  Tap a name to swap witch and wizard`;
   }
   document.body.classList.toggle('empty', n === 0);
+  // Past a handful of characters the name tags would cover the whole screen.
+  document.body.classList.toggle('crowded', n > 8);
+  frameScene();
+}
+
+/** The practice card takes the left of the screen; the wizards move over for it. */
+function frameScene() {
+  const n = players.size;
+  const card = n > 0 && n <= 8 && telemetry.hidden;
+  stage.setShift(card ? 0.14 : 0);
 }
 
 // ---------- Native events ----------
 
+/** A design whose first name nobody in the circle has yet: collisions re-roll with a salt. */
+function freshDesign(name, kind = null, except = null) {
+  const first = (full) => full.split(' ')[0];
+  const taken = new Set([...players.values()].filter((p) => p !== except).map((p) => first(p.design.name)));
+  let design = designFor(name, kind);
+  for (let i = 2; taken.has(first(design.name)) && i < 40; i++) design = designFor(`${name}#${i}`, kind);
+  return design;
+}
+
+/** Witch or wizard for this wand: what it was last swapped to, else the default. */
+function kindFor(name) {
+  const kept = recall(`kind:${name}`);
+  return kept === 'witch' || kept === 'wizard' ? kept : defaultKind;
+}
+
+/** A wand's BLE address rotates, so one wand can join the circle twice. The serial is stable. */
+function dropDuplicate(player) {
+  const serial = player.info && player.info.serial;
+  if (!serial) return;
+  for (const other of players.values()) {
+    if (other === player) continue;
+    if (other.info && String(other.info.serial) === String(serial)) {
+      toast(`${player.design.name} is the same wand twice — releasing the newer link`);
+      player.wand.disconnect?.();
+      removeWand(player.wand.id);
+      renderStatus();
+      return;
+    }
+  }
+}
+
 function addNativeWand(id, name) {
   connecting.delete(id);
   if (players.has(id)) return;
-  const wand = new NativeWand(id, name, nativeTransport);
-  const player = new Player(wand);
+  const wand = new NativeWand(id, name, wandTransport);
+  const player = new Player(wand, { design: freshDesign(wand.name, kindFor(wand.name)) });
   players.set(id, player);
   wand.open().catch(() => {});
 }
@@ -204,13 +549,23 @@ function removeWand(id) {
   const p = players.get(id);
   if (!p) return;
   players.delete(id);
+  stats.delete(id);
   p.wand.lost();
   p.leave();
 }
 
+/** Status codes that mean a wand source is doing its job. */
+const WORKING = new Set(['scanning', 'relay', 'known-wand']);
+
 const handlers = {
   status(ev) {
-    problem = ev.code === 'scanning' ? null : ev.text;
+    if (ev.code === 'wake-wand') {
+      toast(ev.text); // a wand dozed off: worth a mention, not a standing problem
+      return;
+    }
+    const source = String(ev.code).startsWith('relay') ? 'relay' : 'native';
+    if (WORKING.has(ev.code)) trouble.delete(source);
+    else trouble.set(source, ev.text);
     renderStatus();
   },
   found(ev) {
@@ -222,6 +577,12 @@ const handlers = {
     renderStatus();
   },
   notify(ev) {
+    const s = statFor(ev.id);
+    s.times.push(performance.now());
+    s.bytes += ev.hex.length >> 1;
+    s.last = performance.now();
+    const kind = ev.hex.slice(0, 2);
+    s.kinds.set(kind, (s.kinds.get(kind) || 0) + 1);
     players.get(ev.id)?.wand.inject(hexToBytes(ev.hex));
   },
   battery(ev) {
@@ -234,13 +595,98 @@ const handlers = {
   key(ev) {
     onKey(ev.key);
   },
+  heard(ev) {
+    const ears = $('#ears');
+    ears.classList.remove('heard');
+    void ears.offsetWidth; // start the little jump again
+    ears.classList.add('heard');
+    heard(ev.text);
+  },
+  listening(ev) {
+    showEars(ev.code);
+  },
 };
+
+/** The microphone badge: on (listening), silent (switched off at the device), denied, off, failed. */
+const EARS = {
+  on: ['on', 'Say a spell!'],
+  silent: ['muted', 'Microphone is off'],
+  denied: ['muted', 'Tap to let me listen'],
+};
+function showEars(code) {
+  const ears = $('#ears');
+  const [look, words] = EARS[code] || [];
+  ears.hidden = !look;
+  ears.className = look || '';
+  $('#ears-text').textContent = words || '';
+}
+$('#ears').addEventListener('click', () => bridge?.listen?.());
+
+/**
+ * Somebody said something. A spell's name turns the card to that spell and
+ * says how to draw it; "next" and "back" turn the card.
+ */
+function heard(text) {
+  const words = ` ${String(text).toLowerCase()} `;
+  // The app's own listener names the spell outright; anything else is matched by ear.
+  const key = String(text).trim().toLowerCase().replace(/ /g, '_');
+  const spell = SPELL_SHAPES[key] ? { key, name: SPELL_SHAPES[key].name } : spellInWords(text);
+  if (spell) {
+    lessons.request(spell.key);
+    return spell.name;
+  }
+  if (/ wands? (up|ready) /.test(words)) {
+    // Only for somebody with a wand in their hand: "hands up!" across the room
+    // sounds much the same, and should not stop a game nobody is playing.
+    const held = [...players.values()].some((p) => !p.pretend && performance.now() - p.movedAt < 20000);
+    if (!held) return null;
+    ritual.begin();
+    return 'wands up';
+  }
+  if (/ (next|skip|another) /.test(words)) lessons.skip(1);
+  else if (/ (back|again|before) /.test(words)) lessons.skip(/ again /.test(words) ? 0 : -1);
+  else return null;
+  return 'turned';
+}
 
 window.tvwand = {
   onNative(events) {
     for (const ev of events) handlers[ev.type]?.(ev);
   },
 };
+
+// ---------- Wands up! ----------
+
+ritual = startRitual($('#ritual'), {
+  wands: () => [...players.values()].filter((p) => !p.pretend),
+  say,
+  chime,
+  onLock: (player) => stage.joinFx(player.avatar),
+  onPhase: () => renderStatus(),
+  onEnd({ changed }) {
+    lastProgressAt = performance.now();
+    renderStatus();
+    if (changed) toast('The wands were the other way round. Fixed, and remembered.');
+    say(LINES.ready, { now: true });
+    lessons.skip(0); // show the card again and say what is on it
+  },
+});
+
+// The first time real wands meet a circle whose tip setting nobody has
+// checked, ask for a "Wands up!" without being told to. Once per launch.
+let ritualOffered = false;
+function wandIsMoving(player) {
+  if (player.pretend) return;
+  if (ritual.active) {
+    ritual.join(player);
+    return;
+  }
+  if (ritualOffered || tipSource() !== 'measured') return;
+  ritualOffered = true;
+  setTimeout(() => ritual.begin(), 1500);
+}
+
+$('#wands-up').addEventListener('click', () => ritual.begin());
 
 // ---------- Remote control ----------
 
@@ -260,11 +706,27 @@ function addDemo() {
   demoCount++;
   const player = new Player(wand, { demo: true });
   players.set(id, player);
-  player.demoCtl = startDemo(wand);
+  player.demoCtl = startDemo(wand, { toRaw: bodyToRaw, next: demoCast });
   renderStatus();
 }
 
+/** Pretend wizards draw whatever is on the card, so the preview runs the real recogniser. */
+function demoCast() {
+  const key = lessons.aim;
+  const outline = spellOutline(key);
+  if (!outline) return null;
+  const cast = castFromPolylines(key, [outline.map(([x, y]) => ({ x, y }))], 0.85);
+  return { ...cast, announce: false, seconds: Math.max(0.7, cast.length / 1.5) };
+}
+
+/** Demo wizards exist for the desktop preview and for explicit ?demo, nothing else. */
+function demosAllowed() {
+  if (params.has('demo')) return true;
+  return !bridge && !relayUrl;
+}
+
 function toggleDemo() {
+  if (!demosAllowed()) return;
   const demos = [...players.entries()].filter(([, p]) => p.demo);
   if (demos.length) {
     for (const [id] of demos) removeWand(id);
@@ -278,18 +740,165 @@ function toggleDemo() {
 
 function onKey(key) {
   if (key === 'center') recenterAll();
-  else if (key === 'menu') toggleDemo();
+  else if (key === 'menu' && demosAllowed()) toggleDemo();
+  else if (key === 'right') lessons.skip(1);
+  else if (key === 'left') lessons.skip(-1);
+  else if (key === 'up') ritual.begin();
 }
 
 // Keyboard equivalents, for testing in a desktop browser.
 window.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' || e.key === ' ') onKey('center');
   else if (e.key === 'm' || e.key === 'ContextMenu') onKey('menu');
+  else if (e.key === 'ArrowRight') onKey('right');
+  else if (e.key === 'ArrowLeft') onKey('left');
+  else if (e.key === 'ArrowUp' || e.key === 'u') onKey('up');
 });
+
+// Touchscreens (Portal and similar): a tap on the picture re-centres, where
+// there is no remote or keyboard. The things made for tapping (a name tag, the
+// "Wands up!" button, the version label) do their own job instead.
+{
+  let downAt = 0;
+  window.addEventListener('touchstart', () => { downAt = Date.now(); }, { passive: true });
+  window.addEventListener('touchend', (e) => {
+    if (!downAt) return;
+    const control = e.target instanceof Element && e.target.closest('.tag, button, #version');
+    if (!control && e.touches.length === 0 && Date.now() - downAt < 600) onKey('center');
+    downAt = 0;
+  }, { passive: true });
+  window.addEventListener('touchcancel', () => { downAt = 0; }, { passive: true });
+}
+
+// ---------- Telemetry ----------
+
+// Per-wand receive stats, for the debug panel. Nothing here is needed to play.
+const stats = new Map(); // id -> {times, bytes, kinds, last, seenBytes, seenAt, bps}
+let frames = 0;
+let fps = 0;
+
+function statFor(id) {
+  let s = stats.get(id);
+  if (!s) {
+    s = { times: [], bytes: 0, kinds: new Map(), last: 0, seenBytes: 0, seenAt: 0, bps: 0 };
+    stats.set(id, s);
+  }
+  return s;
+}
+
+const telemetry = $('#telemetry');
+
+function setTelemetry(on) {
+  telemetry.hidden = on === undefined ? !telemetry.hidden : !on;
+  document.body.classList.toggle('telemetry', !telemetry.hidden); // the practice card makes room
+  frameScene();
+  if (telemetry.hidden) return;
+  refreshTelemetry();
+}
+
+const deg = (rad) => `${(rad * 180 / Math.PI).toFixed(0)}°`;
+
+function formatUptime(ms) {
+  const m = Math.floor(ms / 60_000);
+  return m < 60 ? `${m} min` : m < 2880 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${Math.floor(m / 1440)} days`;
+}
+
+function refreshTelemetry() {
+  if (telemetry.hidden) return;
+  const now = performance.now();
+  const rows = [];
+
+  const linkName = relayUrl ? 'relay' : bridge ? 'native BLE' : 'desktop preview';
+  const relay = window.__relayStats;
+  const linkState = relayUrl
+    ? (relay?.connected ? '<span class="ok">up</span>' : '<span class="warn">down</span>')
+    : (bridge ? '<span class="ok">up</span>' : '<span class="dim">—</span>');
+  rows.push(`link    <span class="dim">${linkName}</span> ${linkState}`);
+  if (relayUrl && relay) {
+    rows.push(`relay   <span class="dim">${relay.url.replace(/^wss?:\/\//, '')}</span> ${relay.messages} msgs`
+      + `${relay.lastAt ? ` · ${((now - relay.lastAt) / 1000).toFixed(1)}s ago` : ''}`
+      + `${relay.rttMs === null ? '' : ` · ${relay.rttMs} ms`} · ${relay.drops} drop${relay.drops === 1 ? '' : 's'}`);
+  }
+  rows.push(`up      ${formatUptime(now)}${gripPreset ? ` · grip ${gripPreset}` : ''}`);
+  rows.push(`casting <span class="dim">${easeName} · tip ${alignment().tip} (${tipSource()}${ritual.last.at ? `, ${ritual.last.votes} held up` : ''}) · card</span> ${spellName(lessons.aim)}`);
+  rows.push(`scene   ${players.size} wand${players.size === 1 ? '' : 's'} · ${fps} fps`);
+
+  for (const [id, p] of players) {
+    const s = stats.get(id);
+    const name = p.design.name;
+    if (p.demo) {
+      rows.push(`<div class="wand"><span class="name">${name}</span>\n<span class="dim">demo wand — no packets</span></div>`);
+      continue;
+    }
+
+    // Packets and bytes per second, over a sliding second.
+    if (s) {
+      while (s.times.length && now - s.times[0] > 1000) s.times.shift();
+      if (!s.seenAt) {
+        s.seenAt = now;
+        s.seenBytes = s.bytes;
+      } else if (now - s.seenAt >= 1000) {
+        s.bps = Math.round((s.bytes - s.seenBytes) * 1000 / (now - s.seenAt));
+        s.seenAt = now;
+        s.seenBytes = s.bytes;
+      }
+    }
+
+    const rate = s ? `${s.times.length} pkt/s` : 'no packets';
+    const age = s && s.last ? `${((now - s.last) / 1000).toFixed(2)}s` : '—';
+    const batt = p.battery ? `${p.battery.level}%${p.battery.state === 'charging' ? ' ⚡' : ''}` : '—';
+    const info = p.info || {};
+    const meta = [info.wandType && info.wandType !== 'Unknown' ? info.wandType : null,
+                  info.firmware ? `fw ${info.firmware}` : null,
+                  info.serial ? `sn ${info.serial}` : null].filter(Boolean).join(' · ') || 'no device info yet';
+
+    const e = eulerOf(p.tracker.q);
+    const tilt = `tilt ${deg(e.pitch)} yaw ${deg(e.yaw)} roll ${deg(e.roll)}`;
+    const kinds = s && s.kinds.size
+      ? [...s.kinds.entries()].sort((a, b) => b[1] - a[1]).slice(0, 4).map(([k, n]) => `0x${k}×${n}`).join(' ')
+      : '—';
+
+    const dots = [0, 1, 2, 3].map((i) => (p.grip & (1 << i) ? '●' : '○')).join('');
+    const th = p.thresholds;
+    const sens = th && th.some((v) => v !== null)
+      ? [0, 1, 2, 3].map((i) => `${th[i] ?? '?'}/${th[i + 4] ?? '?'}`).join(' ')
+      : '—';
+    const cast = p.spells ? `${p.spells} cast · last ${p.lastSpell}` : 'no spells yet';
+    const v = p.verdict;
+    const drew = p.catcher.drawing ? '<span class="ok">drawing…</span>'
+      : !v ? 'nothing drawn yet'
+      : v.verdict === 'none' ? `no spell (best ${(v.score ?? 0).toFixed(2)})`
+      : `${v.verdict} ${v.name} ${v.score.toFixed(2)}${v.tip ? ` · ${v.tip}` : ''}`;
+
+    rows.push(`<div class="wand"><span class="name">${name}</span> <span class="dim">${id}</span>
+<span>${rate} · ${s ? s.bps : 0} B/s · last ${age} · batt ${batt}</span>
+<span class="dim">${meta}</span>
+<span class="dim">${tilt} · ${kinds}</span>
+<span class="dim">gyro at rest ${p.tracker.offsetKnown ? p.tracker.offset.map((v) => v.toFixed(3)).join(' ') : 'not measured yet'}</span>
+<span>grip ${dots} <span class="dim">sens ${sens}</span> · ${cast}</span>
+<span class="dim">tip ${p.catcher.speed.toFixed(1)} rad/s · look ${p.matchMs.toFixed(1)} ms · ${drew}</span></div>`);
+  }
+
+  $('#telemetry-body').innerHTML = rows.join('\n');
+}
+
+// Tap the version label, or press T, to show or hide the panel.
+$('#version').addEventListener('click', () => setTelemetry());
+window.addEventListener('keydown', (e) => {
+  if (e.key === 't' || e.key === 'T') setTelemetry();
+});
+setInterval(() => {
+  fps = frames;
+  frames = 0;
+  refreshTelemetry();
+}, 1000);
+if (params.has('telemetry')) setTelemetry(true);
 
 // ---------- Run ----------
 
 stage.onFrame((dt) => {
+  frames++;
+  ritual.tick();
   for (const p of players.values()) p.frame(dt);
   for (const p of departing) {
     p.avatar.update(dt, null);
@@ -299,13 +908,50 @@ stage.onFrame((dt) => {
 setInterval(() => { for (const p of players.values()) p.watchdog(); }, 2000);
 
 // For poking at from chrome://inspect (adb) or a desktop devtools console.
-window.wandCircle = { stage, players };
+window.wandCircle = { stage, players, lessons, heard, ritual, voiceCheck };
+listenInBrowser(heard);
+
+// A card nobody has got for a while: say how to draw it again.
+setInterval(() => {
+  if (!players.size || ritual.active || performance.now() - lastProgressAt < 35_000) return;
+  lastProgressAt = performance.now();
+  say(lessons.lesson.say, { quietFor: 6000 });
+}, 5000);
 
 renderStatus();
-if (bridge) {
-  $('#version').textContent = `v${bridge.version()}`;
-  bridge.ready();
-} else {
-  // No Android bridge: a desktop preview. Show demo wands unless asked not to.
-  if (!new URLSearchParams(location.search).has('nodemo')) toggleDemo();
+// ?demowands=N stands in N demo wizards, handy for checking the layout of a crowd.
+const extraDemos = Number(params.get('demowands') || 0);
+if (extraDemos > 0) for (let i = 0; i < Math.min(extraDemos, 24); i++) setTimeout(addDemo, i * 150);
+if (bridge) $('#version').textContent = `v${bridge.version()}`;
+if (relayUrl) {
+  // Wands are reached through a relay host; this device's own radio is left alone.
+  wandTransport = startRelay(relayUrl, (ev) => handlers[ev.type]?.(ev));
 }
+// Always tell the native side the page is up: besides starting Bluetooth (which
+// it skips by itself when a relay is set) this is what lets remote keys through.
+if (bridge) bridge.ready();
+else if (!relayUrl && !params.has('nodemo')) toggleDemo(); // a desktop preview: show demo wands
+
+// ---------- Staying up ----------
+
+// The page is left running for weeks. Two things can quietly wear it down: a
+// lost WebGL context (the GPU process restarting leaves a black canvas), and
+// whatever slow leak a browser accumulates. A reload cures both, and with no
+// wand in the circle nobody sees it happen.
+const REFRESH_AFTER_MS = 12 * 3600_000;
+const QUIET_MS = 10 * 60_000;
+let emptySince = performance.now();
+$('#stage').addEventListener('webglcontextlost', (e) => {
+  e.preventDefault();
+  console.log('WebGL context lost: reloading');
+  setTimeout(() => location.reload(), 1500);
+});
+setInterval(() => {
+  const now = performance.now();
+  if (players.size) {
+    emptySince = 0;
+    return;
+  }
+  if (!emptySince) emptySince = now;
+  if (now > REFRESH_AFTER_MS && now - emptySince > QUIET_MS) location.reload();
+}, 60_000);

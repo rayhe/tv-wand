@@ -23,19 +23,20 @@ const CASTS = [
 
 /**
  * Turn guide polylines (x right, y down, any units) into a demo cast shape:
- * t in [0,1] -> [x, y] in radians, about 0.6 rad across, following the
- * strokes at constant speed.
+ * t in [0,1] -> [x, y] in radians, `across` rad wide, following the strokes
+ * at constant speed. `length` is how far the tip travels, in radians.
  */
-export function castFromPolylines(spell, polylines) {
+export function castFromPolylines(spell, polylines, across = 0.6) {
   const pts = polylines.flat();
   const xs = pts.map((p) => p.x), ys = pts.map((p) => p.y);
   const cx = (Math.min(...xs) + Math.max(...xs)) / 2, cy = (Math.min(...ys) + Math.max(...ys)) / 2;
-  const k = 0.6 / Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys), 1);
+  const k = across / Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys), 1);
   const lens = [0];
   for (let i = 1; i < pts.length; i++) lens.push(lens[i - 1] + Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y));
   const total = lens[lens.length - 1] || 1;
   return {
     spell,
+    length: total * k,
     shape(t) {
       const target = t * total;
       let i = lens.findIndex((l) => l >= target);
@@ -72,8 +73,11 @@ function imuPacket(index, samples) {
 /**
  * Start the fake wand. `toRaw` converts body-frame vectors (X = tip, Z = top)
  * to the IMU's raw axes, so the data matches whatever alignment is in use.
+ * `next()` may supply each cast ({ spell, shape, seconds, announce }); a cast
+ * with announce: false ends without the wand's own "spell recognised" packet,
+ * leaving it to the page to work out what was drawn.
  */
-export function startDemo(wand, { toRaw = (v) => v, casts = CASTS } = {}) {
+export function startDemo(wand, { toRaw = (v) => v, casts = CASTS, next = null } = {}) {
   let stopped = false;
   let index = 0;
   let elevation = 0.15; // radians, tip above level
@@ -101,11 +105,11 @@ export function startDemo(wand, { toRaw = (v) => v, casts = CASTS } = {}) {
     }
   }
 
-  async function cast({ spell, shape }) {
+  async function cast({ spell, shape, seconds = 1.4, announce = true }) {
     wand.inject(buttons(0x01));
     await wait(80);
     wand.inject(buttons(0x0f));
-    const steps = 140;
+    const steps = Math.round((seconds * 1000) / TICK_MS) * PER_PACKET;
     const dt = TICK_MS / 1000 / PER_PACKET;
     let prev = shape(0);
     for (let i = 1; i <= steps && !stopped; i += PER_PACKET) {
@@ -135,14 +139,14 @@ export function startDemo(wand, { toRaw = (v) => v, casts = CASTS } = {}) {
       await wait(10);
     }
     await wait(150);
-    if (!stopped) wand.inject(spellPacket(spell));
+    if (!stopped && announce) wand.inject(spellPacket(spell));
   }
 
   (async () => {
     wand.inject(new Uint8Array([MSG.FIRMWARE_VERSION, 0, 3]));
     for (let n = 0; !stopped; n++) {
       await idle(1200);
-      if (!stopped) await cast(casts[n % casts.length]);
+      if (!stopped) await cast(next?.() ?? casts[n % casts.length]);
     }
   })();
 

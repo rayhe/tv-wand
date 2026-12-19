@@ -2,16 +2,25 @@ package io.github.rayhe.tvwand;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.ActivityManager;
+import android.app.AlarmManager;
+import android.app.PendingIntent;
 import android.bluetooth.BluetoothAdapter;
+import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.SystemClock;
+import android.util.Log;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
+import android.webkit.RenderProcessGoneDetail;
+import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
@@ -33,20 +42,55 @@ import java.util.List;
  * native Bluetooth stack, since Android WebView has no Web Bluetooth.
  *
  * Native -> page: batched events delivered to window.tvwand.onNative([...]).
- * Page -> native: the TvWandNative JavaScript interface.
+ * Page -> native: the TvWandNative JavaScript interface (wand writes, and
+ * speech: the page's spoken hints go through the device's text-to-speech).
+ *
+ * Settings arrive as launch extras and are remembered, so a relaunch from the
+ * home screen, after a reboot or by BootReceiver behaves the same way:
+ *
+ *   --es relay ws://host:port[,ws://other:port]   wands come from a relay ("none" clears it)
+ *   --es query "grip=7/10&demowands=3"            extra page parameters ("none" clears them)
+ *   --ez live true|false    stay up: start at boot, show over the lock screen, keep
+ *                           the wands when another app comes in front
+ *   --ez pin true|false     screen-pin the app, so nothing else can come in front
+ *   --ei return SECONDS     come back to the front this long after leaving it (0 = never)
+ *   --ez telemetry true     open the telemetry panel (not remembered)
  */
 public final class MainActivity extends Activity implements WandManager.Listener {
     /** Served from assets/www. A real https origin keeps ES modules and localStorage working. */
     private static final String ORIGIN_HOST = "appassets.androidplatform.net";
-    private static final String START_URL = "https://" + ORIGIN_HOST + "/index.html";
+    /**
+     * http, not https: Chromium blocks ws:// from an https page as mixed content
+     * even with setMixedContentMode, which would break the wand relay.
+     */
+    private static final String START_URL = "http://" + ORIGIN_HOST + "/index.html";
     private static final int REQ_PERMISSIONS = 1;
     private static final int REQ_ENABLE_BT = 2;
+    private static final int REQ_RETURN = 3;
+    private static final int REQ_MICROPHONE = 4;
     private static final long FLUSH_MS = 16;
+    private static final String TAG = "WandCircle";
+    static final String PREFS = "wandcircle";
+    static final String PREF_LIVE = "live";
 
     private WebView web;
     private WandManager wands;
+    private Voice voice;
+    private Ears listener;
+    private boolean listen; // listen for spell words (where this build can)
+    private boolean microphoneAsked;
+    private boolean microphoneOn; // the listener has been started and not stopped
+    private boolean earsDown; // the listener died in this launch, or keeps dying in this version
+    private JSONObject listening; // the listener's last report, for a page that loads later
     private boolean pageReady;
     private boolean permitted;
+    private String relay; // ws://host:port when wands come from a relay host
+    private boolean showTelemetry;
+    private String extraQuery; // raw extra query parameters, e.g. demowands=10
+    private boolean live; // an always-on display rather than an app somebody opens
+    private boolean pin; // screen-pin the task
+    private int returnSeconds; // come back to the front after this long away; 0 = never
+    private boolean pinTried;
 
     // Events are batched to one evaluateJavascript call per frame: IMU packets
     // from several wands would otherwise flood the UI thread.
@@ -59,22 +103,264 @@ public final class MainActivity extends Activity implements WandManager.Listener
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
         WebView.setWebContentsDebuggingEnabled(true); // chrome://inspect over adb
+        wands = new WandManager(this, this);
+        listener = new Ears(this, new Ears.Sink() {
+            @Override
+            public void heard(String label) {
+                JSONObject ev = event("heard");
+                put(ev, "text", label);
+                post(ev);
+            }
+
+            @Override
+            public void state(String code, String text) {
+                reportListening(code, text);
+            }
+
+            @Override
+            public void crashed() {
+                // Twice in one version is a listener that does not work on this
+                // device. Leave it off rather than have it die at every launch.
+                SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+                boolean again = prefs.getInt("earsFailedIn", 0) == BuildConfig.VERSION_CODE;
+                prefs.edit().putInt("earsFailedIn", BuildConfig.VERSION_CODE)
+                        .putBoolean("earsBroken", again).apply();
+                earsDown = true;
+                microphoneOn = false;
+            }
+        });
+        voice = new Voice(this, new Voice.Ears() {
+            @Override
+            public void talking(long ms) {
+                listener.hush(ms);
+            }
+
+            @Override
+            public void quiet() {
+                listener.unhush(600);
+            }
+        });
+        applyFlags(getIntent());
+        applyWandExtras(getIntent());
+        if (live) showOverLockScreen();
+        buildWebView();
+        web.loadUrl(startUrl());
+        requestBluetoothPermissions();
+    }
+
+    /** Also called again if the WebView's renderer dies, to start over with a fresh one. */
+    private void buildWebView() {
+        pageReady = false;
         web = new WebView(this);
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
         s.setMediaPlaybackRequiresUserGesture(false);
         s.setAllowFileAccess(false);
+        // A relay is plain ws:// on the LAN while the page is https://, which Chromium
+        // would otherwise block as mixed content.
+        s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
         web.setBackgroundColor(0xFF0B0820);
         web.setFocusable(true);
         web.setWebViewClient(new AssetClient());
+        web.setWebChromeClient(new android.webkit.WebChromeClient() {
+            @Override
+            public boolean onConsoleMessage(android.webkit.ConsoleMessage m) {
+                Log.i("WandConsole", m.message() + " @" + m.sourceId() + ":" + m.lineNumber());
+                return true;
+            }
+        });
         web.addJavascriptInterface(new Bridge(), "TvWandNative");
         setContentView(web);
         hideSystemUi();
+    }
 
-        wands = new WandManager(this, this);
-        web.loadUrl(START_URL);
-        requestBluetoothPermissions();
+    /** An always-on display should come up by itself after a reboot, lock screen or not. */
+    @SuppressWarnings("deprecation")
+    private void showOverLockScreen() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true);
+        } else {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED);
+        }
+    }
+
+    /** A TV is somebody's TV; anything else this runs on (a Portal, a tablet on a stand) is a display. */
+    static boolean liveByDefault(Context ctx) {
+        return !ctx.getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK);
+    }
+
+    /** The scene, plus ?relay=... when wands arrive over the network instead. */
+    private String startUrl() {
+        StringBuilder url = new StringBuilder(START_URL);
+        char sep = '?';
+        if (relay != null && !relay.isEmpty()) {
+            url.append(sep).append("relay=").append(Uri.encode(relay));
+            sep = '&';
+        }
+        if (showTelemetry) {
+            url.append(sep).append("telemetry=1");
+            sep = '&';
+        }
+        if (extraQuery != null && !extraQuery.isEmpty()) url.append(sep).append(extraQuery);
+        return url.toString();
+    }
+
+    private void applyFlags(Intent intent) {
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        if (intent != null) {
+            SharedPreferences.Editor edit = prefs.edit();
+            String extra = intent.getStringExtra("relay");
+            if (extra != null) edit.putString("relay", clearable(extra));
+            String query = intent.getStringExtra("query");
+            if (query != null) edit.putString("query", clearable(query));
+            if (intent.hasExtra("live")) edit.putBoolean(PREF_LIVE, intent.getBooleanExtra("live", true));
+            if (intent.hasExtra("pin")) edit.putBoolean("pin", intent.getBooleanExtra("pin", false));
+            if (intent.hasExtra("listen")) {
+                edit.putBoolean("listen", intent.getBooleanExtra("listen", true));
+                edit.remove("earsBroken").remove("earsFailedIn"); // asked for by hand: try again
+                earsDown = false;
+            }
+            if (intent.hasExtra("return")) edit.putInt("return", Math.max(0, intent.getIntExtra("return", 0)));
+            edit.apply();
+            if (intent.hasExtra("telemetry")) showTelemetry = intent.getBooleanExtra("telemetry", false);
+        }
+        String savedRelay = prefs.getString("relay", "");
+        relay = savedRelay == null || savedRelay.isEmpty() ? null : savedRelay;
+        extraQuery = prefs.getString("query", "");
+        live = prefs.getBoolean(PREF_LIVE, liveByDefault(this));
+        pin = prefs.getBoolean("pin", false);
+        listen = prefs.getBoolean("listen", true);
+        if (prefs.getBoolean("earsBroken", false) && prefs.getInt("earsFailedIn", 0) == BuildConfig.VERSION_CODE) {
+            earsDown = true;
+        }
+        returnSeconds = prefs.getInt("return", 0);
+    }
+
+    // ---------- Listening for spell words ----------
+
+    /**
+     * Start listening, asking for the microphone the first time. Only while the
+     * app is on screen: onStop stops it again.
+     *
+     * @param ask whether to put the system's question on screen if the answer is not known yet
+     */
+    private void startListening(boolean ask) {
+        if (!Ears.available() || earsDown) return;
+        if (!listen) {
+            if (microphoneOn) listener.stop();
+            microphoneOn = false;
+            reportListening("off", "Not listening");
+            return;
+        }
+        if (listener.permitted()) {
+            listener.start();
+            microphoneOn = true;
+        } else if (ask && !microphoneAsked) {
+            microphoneAsked = true;
+            requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, REQ_MICROPHONE);
+        } else {
+            reportListening("denied", "Not allowed to use the microphone");
+        }
+    }
+
+    private void reportListening(String code, String text) {
+        listening = event("listening");
+        put(listening, "code", code);
+        put(listening, "text", text);
+        post(listening);
+    }
+
+    /**
+     * For testing without a microphone: adb shell am start ... --es hear /path/to/16k-mono.wav
+     * (or a folder of them). What the keyword model makes of them goes to the log; with
+     * --ez write true it writes down how each one sounds to it instead.
+     */
+    private void hearIfAsked(Intent intent) {
+        String path = intent == null ? null : intent.getStringExtra("hear");
+        if (path == null || !BuildConfig.DEBUG || !Ears.available()) return;
+        intent.removeExtra("hear"); // once, not again at every page load
+        listener.hearFile(path, intent.getBooleanExtra("write", false));
+    }
+
+    /** An empty string is awkward to pass through adb, so "none" clears a setting too. */
+    private static String clearable(String value) {
+        String v = value.trim();
+        return v.equalsIgnoreCase("none") ? "" : v;
+    }
+
+    /** Wands can be handed to the app on launch: adb shell am start ... --es wand AA:BB:.. */
+    private void applyWandExtras(Intent intent) {
+        if (intent == null) return;
+        String single = intent.getStringExtra("wand");
+        if (single != null) {
+            for (String mac : single.split("[,;\\s]+")) wands.addKnown(mac);
+        }
+        String many = intent.getStringExtra("wands");
+        if (many != null) {
+            for (String mac : many.split("[,;\\s]+")) wands.addKnown(mac);
+        }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        String before = startUrl();
+        applyFlags(intent);
+        applyWandExtras(intent);
+        if (live) showOverLockScreen();
+        if (relay != null) wands.stop(); // the relay host has the wands now
+        else requestBluetoothPermissions();
+        if (!before.equals(startUrl())) web.loadUrl(startUrl());
+        if (pageReady) startListening(true);
+        hearIfAsked(intent);
+        pinTried = false;
+        pinIfAsked();
+    }
+
+    /**
+     * Screen-pin the task. Without device-owner rights the system may ask the
+     * viewer to confirm, or (on a Portal) do nothing at all; `adb shell am task
+     * lock` pins without asking, which is what relay/portal_live.py does.
+     */
+    private void pinIfAsked() {
+        if (!pin || pinTried) return;
+        pinTried = true; // once per launch: a declined prompt should not come back on every resume
+        ActivityManager am = getSystemService(ActivityManager.class);
+        if (am != null && am.getLockTaskModeState() != ActivityManager.LOCK_TASK_MODE_NONE) return;
+        try {
+            startLockTask();
+        } catch (RuntimeException e) {
+            Log.i(TAG, "pin refused: " + e);
+        }
+    }
+
+    // ---------- Coming back to the front ----------
+
+    private PendingIntent returnIntent() {
+        Intent i = new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        return PendingIntent.getActivity(this, REQ_RETURN, i,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    }
+
+    /**
+     * Off unless asked for (--ei return SECONDS): the app cannot tell a video
+     * call from an idle home screen, so it should not barge back in by default.
+     * A non-wakeup alarm, so a display that was put to sleep stays asleep.
+     */
+    private void scheduleReturn() {
+        AlarmManager alarms = getSystemService(AlarmManager.class);
+        if (alarms == null) return;
+        if (live && returnSeconds > 0) {
+            alarms.set(AlarmManager.ELAPSED_REALTIME,
+                    SystemClock.elapsedRealtime() + returnSeconds * 1000L, returnIntent());
+        }
+    }
+
+    private void cancelReturn() {
+        AlarmManager alarms = getSystemService(AlarmManager.class);
+        if (alarms != null) alarms.cancel(returnIntent());
     }
 
     private void hideSystemUi() {
@@ -95,6 +381,11 @@ public final class MainActivity extends Activity implements WandManager.Listener
     }
 
     private void requestBluetoothPermissions() {
+        if (relay != null) return; // the relay host does the Bluetooth work
+        if (permitted) {
+            maybeStart();
+            return;
+        }
         List<String> missing = new ArrayList<>();
         for (String p : neededPermissions()) {
             if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) missing.add(p);
@@ -109,6 +400,10 @@ public final class MainActivity extends Activity implements WandManager.Listener
 
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
+        if (requestCode == REQ_MICROPHONE) {
+            startListening(false);
+            return;
+        }
         if (requestCode != REQ_PERMISSIONS) return;
         boolean ok = results.length > 0;
         for (int r : results) ok &= r == PackageManager.PERMISSION_GRANTED;
@@ -119,9 +414,10 @@ public final class MainActivity extends Activity implements WandManager.Listener
 
     @SuppressWarnings("MissingPermission")
     private void maybeStart() {
+        if (relay != null) return; // wands come over the network, not this radio
         if (!pageReady || !permitted) return;
         if (!wands.bluetoothAvailable()) {
-            onStatus("no-bluetooth", "This TV has no Bluetooth LE adapter.");
+            onStatus("no-bluetooth", "This device has no Bluetooth LE adapter.");
             return;
         }
         if (!wands.bluetoothEnabled()) {
@@ -145,19 +441,28 @@ public final class MainActivity extends Activity implements WandManager.Listener
     protected void onResume() {
         super.onResume();
         hideSystemUi();
-        if (permitted && pageReady) wands.start();
+        cancelReturn();
+        if (relay == null && permitted && pageReady) wands.start();
+        if (pageReady) startListening(false);
+        pinIfAsked();
     }
 
     @Override
     protected void onStop() {
         super.onStop();
-        // Let the wands go when the app is backgrounded, so a phone app can have them.
-        wands.stop();
+        // Let the wands go when the app is backgrounded, so a phone app can have
+        // them. An always-on display keeps them: it is coming back.
+        if (!live) wands.stop();
+        listener.stop(); // nobody is looking at the circle: the microphone is none of its business
+        microphoneOn = false;
+        scheduleReturn();
     }
 
     @Override
     protected void onDestroy() {
         wands.stop();
+        listener.stop();
+        voice.shutdown();
         web.destroy();
         super.onDestroy();
     }
@@ -283,9 +588,27 @@ public final class MainActivity extends Activity implements WandManager.Listener
             runOnUiThread(() -> {
                 pageReady = true;
                 wands.replay(); // wands already connected before a page reload
+                if (listening != null) post(listening);
                 flush();
                 maybeStart();
+                startListening(true);
+                hearIfAsked(getIntent());
             });
+        }
+
+        /** The page's microphone badge was tapped: ask again, or say why not. */
+        @JavascriptInterface
+        public void listen() {
+            runOnUiThread(() -> {
+                microphoneAsked = false;
+                startListening(true);
+            });
+        }
+
+        /** The page is about to make speech-like sound of its own for this long. */
+        @JavascriptInterface
+        public void hush(int ms) {
+            listener.hush(Math.max(0, Math.min(ms, 20000)));
         }
 
         @JavascriptInterface
@@ -297,6 +620,18 @@ public final class MainActivity extends Activity implements WandManager.Listener
         @JavascriptInterface
         public void disconnect(String id) {
             runOnUiThread(() -> wands.disconnect(id));
+        }
+
+        /** Say something aloud; `interrupt` cuts off what is being said. */
+        @JavascriptInterface
+        public void speak(String text, boolean interrupt) {
+            runOnUiThread(() -> voice.say(text, interrupt));
+        }
+
+        /** Stop the device's own speech (a recorded line is about to be played instead). */
+        @JavascriptInterface
+        public void quiet() {
+            runOnUiThread(() -> voice.stop());
         }
 
         @JavascriptInterface
@@ -335,6 +670,29 @@ public final class MainActivity extends Activity implements WandManager.Listener
         public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
             pageReady = false;
         }
+
+        @Override
+        public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+            if (!request.isForMainFrame()) return;
+            Log.i(TAG, "page failed to load (" + error.getDescription() + "), retrying");
+            view.postDelayed(() -> view.loadUrl(startUrl()), 2000);
+        }
+
+        /**
+         * The renderer was killed (low memory) or crashed. Left alone that takes
+         * the whole app down with it; a display that is meant to stay up builds a
+         * fresh WebView instead. Connected wands are replayed to the new page.
+         */
+        @Override
+        public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+            Log.i(TAG, "renderer gone (crashed=" + detail.didCrash() + "), rebuilding the page");
+            if (view == web) {
+                view.destroy();
+                buildWebView();
+                web.loadUrl(startUrl());
+            }
+            return true;
+        }
     }
 
     private static String mimeOf(String path) {
@@ -349,6 +707,7 @@ public final class MainActivity extends Activity implements WandManager.Listener
             case "png": return "image/png";
             case "svg": return "image/svg+xml";
             case "woff2": return "font/woff2";
+            case "ogg": return "audio/ogg";
             case "txt": return "text/plain";
             default: return "application/octet-stream";
         }
