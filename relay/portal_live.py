@@ -5,27 +5,33 @@ One command for an always-on wand display:
 
     python relay/portal_live.py
 
-It does three things, and keeps doing them until stopped (Ctrl+C):
+It keeps the app on screen, until stopped (Ctrl+C): started if it is not
+running, brought back when the Portal has sat on its home screen or photo frame
+for a minute, and screen-pinned so a stray swipe cannot leave it.
 
-  * runs the wand relay, so this machine's Bluetooth listens for wands
-    (restarted if it ever exits, or stops answering);
-  * forwards the relay's port to the Portal over the USB cable (adb reverse),
-    so the app reaches it at ws://127.0.0.1 and no Wi-Fi address has to stay put;
-  * keeps the app on screen: started if it is not running, brought back when
-    the Portal has sat on its home screen or photo frame for a minute, and
-    screen-pinned so a stray swipe cannot leave it.
+The wands are the Portal's own business: the app reaches them with the Portal's
+Bluetooth, and nothing here is in their way. If this machine stops, the wands
+carry on; only the pinning and the bringing-back stop.
+
+    python relay/portal_live.py --relay      the old way: this machine's Bluetooth listens for the wands
+
+With --relay it also runs the wand relay (restarted if it ever exits, or stops
+answering) and forwards the relay's port to the Portal over the USB cable (adb
+reverse), so the app reaches it at ws://127.0.0.1 and no Wi-Fi address has to
+stay put. That is for a display whose own Bluetooth cannot be used, or as a
+stand-in while something is wrong with it.
 
     python relay/portal_live.py --release    give the Portal back: unpin it and stop holding the screen
     python relay/portal_live.py --hold       take it again (undoes --release)
     python relay/portal_live.py --no-pin     keep it in front without pinning
 
 --release and --hold talk to the copy that is already running (through a flag
-file next to this script), so the relay keeps going and the choice survives a
-restart of either machine. On the Portal itself, touching and holding Back and
-Home unpins; the circle then returns once the home screen has been idle.
+file next to this script), so the choice survives a restart of either machine.
+On the Portal itself, touching and holding Back and Home unpins; the circle
+then returns once the home screen has been idle.
 
-Only the standard library is used here; the relay it starts needs bleak and
-websockets (see wand_relay.py).
+Only the standard library is used here; the relay needs bleak and websockets
+(see wand_relay.py).
 """
 
 import argparse
@@ -129,6 +135,7 @@ class Portal:
         return bool(m) and m.group(1) != "NONE"
 
     def start(self, relay):
+        """Bring the app to the front and tell it where its wands come from ("none": its own Bluetooth)."""
         # pin false: the app's own pinning makes the Portal ask the viewer to
         # confirm. Pinning from here (am task lock) does not ask.
         rc, out = self.shell("am start -n %s --es relay %s --ez live true --ez pin false" % (ACTIVITY, relay))
@@ -198,21 +205,25 @@ def main():
     ap = argparse.ArgumentParser(description="Keep Wand Circle live on a Portal attached over USB.")
     ap.add_argument("--adb", help="path to adb (default: found on PATH or in the Android SDK)")
     ap.add_argument("--serial", help="the device to manage, if more than one is attached")
+    ap.add_argument("--relay", action="store_true",
+                    help="reach the wands with this machine's Bluetooth instead of the Portal's: "
+                         "run the wand relay and point the app at it")
     ap.add_argument("--port", type=int, default=8770, help="relay port (default 8770)")
     ap.add_argument("--also", metavar="WS_URL", action="append", default=[],
                     help="another address for the same relay, tried if USB forwarding is down "
-                         "(e.g. ws://192.168.1.20:8770)")
+                         "(e.g. ws://192.168.1.20:8770); implies --relay")
     ap.add_argument("--no-pin", action="store_true", help="do not screen-pin the app")
-    ap.add_argument("--no-relay", action="store_true", help="do not run the relay here (it runs elsewhere)")
+    ap.add_argument("--no-relay", action="store_true",
+                    help="with --relay: do not run the relay here (it runs elsewhere)")
     ap.add_argument("--away", type=int, default=60, metavar="SECONDS",
                     help="how long the Portal's own idle screen may hold the front before the circle "
                          "takes it back (default 60)")
     ap.add_argument("--every", type=float, default=5.0, metavar="SECONDS", help="how often to check (default 5)")
     ap.add_argument("--release", action="store_true",
-                    help="give the Portal back: unpin it and stop holding its screen (the relay keeps running)")
+                    help="give the Portal back: unpin it and stop holding its screen")
     ap.add_argument("--hold", action="store_true", help="hold the Portal's screen again, after --release")
     ap.add_argument("relay_args", nargs=argparse.REMAINDER,
-                    help="after --, extra arguments for wand_relay.py (e.g. -- --simulate 2)")
+                    help="after --, extra arguments for wand_relay.py (e.g. -- --simulate 2); implies --relay")
     args = ap.parse_args()
 
     portal = Portal(find_adb(args.adb), args.serial)
@@ -231,15 +242,20 @@ def main():
         say("holding: a running portal_live.py takes the Portal's screen again within a few seconds")
         return
 
-    relay_urls = ",".join(["ws://127.0.0.1:%d" % args.port] + args.also)
-    relay = None if args.no_relay else Relay(args.port, [a for a in args.relay_args if a != "--"])
+    relay_args = [a for a in args.relay_args if a != "--"]
+    relayed = args.relay or args.no_relay or bool(args.also) or bool(relay_args)
+    # What the app is told: the relay's addresses, or "none" for the Portal's own Bluetooth.
+    wands_from = ",".join(["ws://127.0.0.1:%d" % args.port] + args.also) if relayed else "none"
+    relay = Relay(args.port, relay_args) if relayed and not args.no_relay else None
     pin = not args.no_pin
     away_since = 0.0  # 0: take the screen straight away the first time round
     was_attached = None
     was_released = None
     warned_missing = False
+    told = None  # the device whose app has been told where its wands come from
 
-    say("keeping Wand Circle live (relay %s, %s)" % (relay_urls, "pinned" if pin else "not pinned"))
+    say("keeping Wand Circle live (%s, %s)" % ("relay " + wands_from if relayed else "the Portal's own Bluetooth",
+                                               "pinned" if pin else "not pinned"))
     try:
         while True:
             if relay:
@@ -249,6 +265,7 @@ def main():
             if serial != was_attached:
                 say("Portal %s attached" % serial if serial else "no Portal attached: waiting for one")
                 was_attached = serial
+                told = None
             if serial:
                 portal.serial = serial
                 if not portal.installed():
@@ -257,7 +274,8 @@ def main():
                         warned_missing = True
                 else:
                     warned_missing = False
-                    portal.forward(args.port)
+                    if relayed:
+                        portal.forward(args.port)
                     released = os.path.exists(RELEASED)
                     if released != was_released:
                         if released:
@@ -271,6 +289,11 @@ def main():
                         pass  # the relay and the port stay up; the screen is the Portal's own
                     elif package == APP:
                         away_since = None
+                        if told != serial and portal.start(wands_from):
+                            # It was already in front, perhaps set up the other
+                            # way by an earlier run. Telling it again changes
+                            # nothing if it was not.
+                            told = serial
                         if pin and not portal.pinned():
                             say("pinned" if portal.pin(task) else "could not pin (the Portal refused)")
                     elif package is None or package in IDLE_PACKAGES:
@@ -279,7 +302,8 @@ def main():
                             away_since = time.monotonic()
                         if time.monotonic() - away_since >= args.away:
                             say("bringing the circle to the front (was: %s)" % package)
-                            portal.start(relay_urls)
+                            if portal.start(wands_from):
+                                told = serial
                             away_since = None
                     else:
                         away_since = None  # somebody is using the Portal for something else

@@ -30,54 +30,74 @@ The APK is attached to the [latest release](../../releases/latest). You can also
 
 On first launch, allow the Bluetooth ("Nearby devices") permission. The wands must not be connected to a phone app at the same time.
 
-## Install on a Meta Portal (or any device that cannot scan)
+## Install on a Meta Portal
 
-A Portal ("aloha", Android 9) gives third-party apps no Bluetooth LE at all. Every `startScan`
-fails with `SCAN_FAILED_INTERNAL_ERROR`, the Settings app can never discover a BLE accessory, and
-`connectGatt` returns null even for a wand whose address is already known (tried as a direct and
-as a background connection). So no app on the Portal can reach a wand directly — root doesn't
-help, `adbd` won't even run as root on a production build.
+A Portal ("aloha", Android 9) has a Bluetooth LE radio but does not declare it, and Android hands
+its LE service only to apps on a device that does. So the standard calls fail there: every
+`startScan` ends in `SCAN_FAILED_INTERNAL_ERROR` and `connectGatt` returns null.
+[portal_issue.md](portal_issue.md) has the detail, written up as a bug report for Meta.
 
-(Classic discovery, `startDiscovery()`, is no way round it either: on a Portal+ it runs, but twenty
-rounds of it reported only BR/EDR devices and never an LE one.)
-
-The relay is only a pipe for the radio: spell recognition, the practice card and the voice all run
-in the app on the Portal.
-
-`relay/wand_relay.py` bridges it. Run the relay on any machine that can see the wand (this works
-with bleak on Windows, macOS and Linux); it keeps the BLE link and forwards packets as JSON over a
-WebSocket, while the Portal runs the whole scene and parses every packet exactly as it would
-natively. The only things that differ from a native link are that the Portal never touches its own
-radio and that the relay (not the Portal) is what has to be near the wands.
+The app gets round it (`LeAccess.java`). On a device that has Bluetooth but no declared LE, it
+binds the Bluetooth app's GATT service itself and hands that to the adapter; scanning and
+connecting then work as they do anywhere else. Nothing has to be set: a Portal finds wands with
+its own radio, like a TV. This leans on Android internals, so it is only tried on such a device.
+It was written for Android 9 and would not work from Android 11 on.
 
 ### An always-on wand display
 
-With the Portal plugged into the relay machine over USB, one command does everything and keeps
-doing it:
+With the Portal plugged into a computer over USB, one command keeps the circle on its screen:
 
 ```bash
-pip install bleak websockets
 adb install -r app-debug.apk
 python relay/portal_live.py
 ```
 
-`portal_live.py` runs the relay (and restarts it if it exits), forwards the relay's port to the
-Portal through the cable (`adb reverse`, so the app uses `ws://127.0.0.1:8770` and no Wi-Fi address
-has to stay put), starts the app, brings it back whenever the Portal's home screen or photo frame
+`portal_live.py` starts the app, brings it back whenever the Portal's home screen or photo frame
 has had the screen for a minute, and screen-pins it so a stray swipe cannot leave it. Somebody
 using the Portal for something else on purpose (a call, Settings) is left alone until they are done.
+
+The wands do not depend on the computer: they are connected to the Portal, and stay if the computer
+is off. Only the pinning and the bringing-back stop. (With no computer at all, `--ei return 120`
+has the app bring itself back; it cannot pin itself without asking.)
 
 - A pinned Portal shows nothing else, incoming calls included. To use it as a Portal, touch and
   hold **Back** and **Home** on its screen to unpin; the circle comes back once the home screen has
   been idle for a minute.
 - `python relay/portal_live.py --release` gives the Portal back for good: it unpins it and tells
-  the running copy to leave the screen alone (the relay keeps running). `--hold` takes it again.
-- `--no-pin` keeps the circle in front without pinning. `--also ws://<relay-ip>:8770` adds a Wi-Fi
-  address for the same relay, used if the cable is unplugged.
-- The relay connects every wand that wakes within its range and keeps it, so a wand it holds
-  cannot join the circle on a TV at the same time.
+  the running copy to leave the screen alone. `--hold` takes it again.
+- `--no-pin` keeps the circle in front without pinning.
 - To have it start with Windows, put a shortcut to `pythonw relay\portal_live.py` in the Startup
   folder (`shell:startup`).
+- A wand that announces itself but never finishes connecting is tried again each time it is
+  heard. After five failures in a row the circle says once that it is not answering, and goes on
+  trying without showing it until it does.
+
+## A relay, for a device that cannot reach the wands
+
+Some screens cannot reach a wand themselves: no usable Bluetooth LE, or too far from where the
+wands are. `relay/wand_relay.py` bridges it. Run the relay on any machine that can see the wand
+(this works with bleak on Windows, macOS and Linux); it keeps the BLE link and forwards packets as
+JSON over a WebSocket, while the device runs the whole scene and parses every packet exactly as it
+would natively. The relay is only a pipe for the radio: spell recognition, the practice card and
+the voice all run in the app. What differs from a native link is that the device never touches
+its own radio and that the relay is what has to be near the wands.
+
+A Portal used to need this, before the app could reach its Bluetooth. It still can use it:
+
+```bash
+pip install bleak websockets
+python relay/portal_live.py --relay
+```
+
+With `--relay`, `portal_live.py` also runs the relay (and restarts it if it exits), forwards the
+relay's port to the Portal through the cable (`adb reverse`, so the app uses `ws://127.0.0.1:8770`
+and no Wi-Fi address has to stay put) and points the app at it. Run it without `--relay` again to
+go back to the Portal's own Bluetooth.
+
+- `--also ws://<relay-ip>:8770` adds a Wi-Fi address for the same relay, used if the cable is
+  unplugged.
+- The relay connects every wand that wakes within its range and keeps it, so a wand it holds
+  cannot join the circle on a TV at the same time.
 - The relay is built not to need looking after. Every Bluetooth call has a deadline, so a call
   that never returns costs one attempt and not the wand (one such call once left two wands marked
   "connecting", and ignored, for two days). `portal_live.py` starts the relay again if it exits or
@@ -284,10 +304,10 @@ Android WebView has no Web Bluetooth, so the app splits in two:
 
 | Part | Files | Job |
 | --- | --- | --- |
-| Native | `MainActivity.java`, `WandManager.java` | Scans without stopping for `MCW-` wands, connects one at a time, raises the MTU (IMU packets don't fit in 23 bytes), subscribes to notifications and battery, and serialises GATT writes per wand. Events reach the page in one batch per frame. |
+| Native | `MainActivity.java`, `WandManager.java`, `LeAccess.java` | Scans without stopping for `MCW-` wands, connects one at a time, raises the MTU (IMU packets don't fit in 23 bytes), subscribes to notifications and battery, and serialises GATT writes per wand. Events reach the page in one batch per frame. `LeAccess` first reaches Bluetooth LE on a device that has it but does not declare it (a Portal). |
 | Bridge | `www/native-wand.js` | `NativeWand` extends web-wand's `MagicCasterWand` with the native link as its transport. Packet parsing, macros and IMU start/retry are reused unchanged. |
 | Relay | `relay/wand_relay.py`, `www/relay.js` | For devices that cannot reach a wand themselves: the relay host keeps the BLE link and the page speaks the same event JSON over a WebSocket, so nothing above the transport changes. |
-| Always on | `BootReceiver.java`, `relay/portal_live.py` | Starts the app after a reboot; from the relay machine, keeps the relay running, the port forwarded and the app in front and pinned. |
+| Always on | `BootReceiver.java`, `relay/portal_live.py` | Starts the app after a reboot; from a computer on USB, keeps the app in front and pinned (and, with `--relay`, the relay running and its port forwarded). |
 | Casting | `www/caster.js`, `www/spellmatch.js` | Cuts a wand's motion into drawings (it starts when the tip moves and ends when it stops), flattens each onto the plane the caster drew it on, and matches it against the 64 spell shapes: resampled, scaled, turned within a limit, compared by dynamic time warping. Also checks a wand that is still moving for the card's spell. |
 | Practice card | `www/lessons.js`, `www/spell-shapes.js` | The spell to try, the lesson order, the caster's ink over the shape, and the hints. |
 | Voice | `www/voice.js`, `www/voices/`, `www/sounds.js`, `Voice.java`, `tools/make_voices.py` | The cast's recorded lines, played one remark at a time; the device's text-to-speech for anything unrecorded; matching heard words to spells; synthesised chimes. |

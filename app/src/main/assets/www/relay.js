@@ -1,12 +1,10 @@
 // relay.js — wands reached over the network, for devices whose own Bluetooth
 // cannot see them.
 //
-// The Magic Caster Wand answers BLE on a rotating random address. Android 9 has
-// no way to address a random-address peripheral (getRemoteLeDevice arrived in
-// API 31), and a Meta Portal's Bluetooth stack cannot even scan, so a Portal can
-// never connect to a wand by itself. relay/wand_relay.py runs on a machine that
-// can, keeps the link, and forwards packets as JSON events — the same shape the
-// Android bridge sends — so everything downstream is unchanged.
+// relay/wand_relay.py runs on a machine that can, keeps the link, and forwards
+// packets as JSON events — the same shape the Android bridge sends — so
+// everything downstream is unchanged. (A Meta Portal used to need this. The app
+// now reaches its Bluetooth LE itself: see LeAccess.java.)
 //
 // The link is meant to stay up for days. It reconnects by itself, notices a
 // socket that has gone quiet without closing, and can be given several

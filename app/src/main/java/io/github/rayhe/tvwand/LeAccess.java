@@ -1,0 +1,260 @@
+package io.github.rayhe.tvwand;
+
+import android.annotation.SuppressLint;
+import android.bluetooth.BluetoothAdapter;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.ServiceConnection;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+import android.content.pm.ServiceInfo;
+import android.os.Build;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.util.Log;
+
+import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Bluetooth LE on a device that has it but does not say so.
+ *
+ * Android hands an app its Bluetooth LE service only on a device that declares
+ * the feature android.hardware.bluetooth_le. A Meta Portal (Android 9) leaves
+ * the declaration out. Its radio does LE and its GATT service is running, but
+ * the system's Bluetooth manager never binds that service, so it has none to
+ * give: every startScan fails SCAN_FAILED_INTERNAL_ERROR and connectGatt
+ * returns null. portal_issue.md has the detail.
+ *
+ * The GATT service is an ordinary exported service of the Bluetooth app, so
+ * this binds it directly and gives the adapter a stand-in for the Bluetooth
+ * manager: one that answers getBluetoothGatt() with the service just bound and
+ * passes every other call through. BluetoothLeScanner and connectGatt then work
+ * as they do on any other device, and nothing else in the app knows.
+ *
+ * This reaches into Android's internals (a private field and two interfaces
+ * that are not in the SDK), so it is only tried where the standard way cannot
+ * work, and every step that fails leaves things as they were. It was written
+ * for, and tested on, Android 9. Android 11 and later close the door used here
+ * to reach those internals; a device that new and still missing the feature
+ * would need the relay.
+ *
+ * Everything here runs on the main thread.
+ */
+@SuppressLint({"PrivateApi", "DiscouragedPrivateApi", "SoonBlockedPrivateApi"})
+final class LeAccess {
+    interface Then {
+        /** @param usable whether Bluetooth LE can be reached now */
+        void done(boolean usable);
+    }
+
+    private static final String TAG = "WandCircle";
+    private static final String GATT = "android.bluetooth.IBluetoothGatt";
+    private static final long WAIT_MS = 8_000;
+
+    private static final Handler main = new Handler(Looper.getMainLooper());
+    private static final List<Then> waiting = new ArrayList<>();
+    private static Context app;
+    private static Object real; // the system's Bluetooth manager, as the adapter first held it
+    private static volatile Object gatt; // the GATT service, or null while the Bluetooth app is down
+    private static boolean standing; // the adapter holds the stand-in
+    private static boolean bound;
+    private static boolean opened; // non-SDK members have been asked for
+    private static boolean hopeless; // it cannot be done on this device; stop trying
+
+    private LeAccess() {
+    }
+
+    /** Whether this device keeps Bluetooth LE from apps although it has Bluetooth. */
+    static boolean needed(Context ctx, BluetoothAdapter adapter) {
+        return adapter != null
+                && !ctx.getPackageManager().hasSystemFeature(PackageManager.FEATURE_BLUETOOTH_LE);
+    }
+
+    /** Reach the GATT service, then call back. Safe to call again at any time. */
+    static void open(Context ctx, BluetoothAdapter adapter, Then then) {
+        if (hopeless) {
+            then.done(false);
+            return;
+        }
+        if (gatt != null && standing) {
+            then.done(true);
+            return;
+        }
+        waiting.add(then);
+        main.postDelayed(() -> {
+            if (waiting.remove(then)) {
+                Log.i(TAG, "le: the GATT service has not answered");
+                then.done(false);
+            }
+        }, WAIT_MS);
+        if (bound) return; // the answer is on its way
+        app = ctx.getApplicationContext();
+        try {
+            if (!opened) {
+                opened = true;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) openNonSdk();
+            }
+            if (real == null) {
+                Field field = managerField();
+                real = field.get(adapter);
+            }
+            if (!standing && real.getClass().getMethod("getBluetoothGatt").invoke(real) != null) {
+                Log.i(TAG, "le: the system hands out its GATT service after all");
+                answer(true);
+                return;
+            }
+            Intent intent = gattService();
+            if (intent == null) {
+                Log.i(TAG, "le: this device has no GATT service to bind");
+                giveUp();
+                return;
+            }
+            // No BIND_AUTO_CREATE: the Bluetooth app starts and stops this
+            // service with the radio, and this binding should not hold it up.
+            bound = app.bindService(intent, new Link(adapter), 0);
+            if (!bound) {
+                Log.i(TAG, "le: the GATT service refused the binding");
+                giveUp();
+            }
+        } catch (Exception | LinkageError e) {
+            Log.i(TAG, "le: cannot reach Bluetooth LE here: " + e);
+            giveUp();
+        }
+    }
+
+    private static void giveUp() {
+        hopeless = true;
+        answer(false);
+    }
+
+    private static void answer(boolean usable) {
+        List<Then> all = new ArrayList<>(waiting);
+        waiting.clear();
+        for (Then then : all) then.done(usable);
+    }
+
+    /** The Bluetooth app's GATT service: a system app's, never some other app's that claims the name. */
+    private static Intent gattService() {
+        Intent intent = new Intent(GATT);
+        for (ResolveInfo found : app.getPackageManager().queryIntentServices(intent, 0)) {
+            ServiceInfo service = found.serviceInfo;
+            if (service == null || !service.exported || service.applicationInfo == null) continue;
+            if ((service.applicationInfo.flags & ApplicationInfo.FLAG_SYSTEM) == 0) continue;
+            return intent.setComponent(new ComponentName(service.packageName, service.name));
+        }
+        return null;
+    }
+
+    private static Field managerField() throws NoSuchFieldException {
+        Field field = BluetoothAdapter.class.getDeclaredField("mManagerService");
+        field.setAccessible(true);
+        return field;
+    }
+
+    private static final class Link implements ServiceConnection {
+        private final BluetoothAdapter adapter;
+
+        Link(BluetoothAdapter adapter) {
+            this.adapter = adapter;
+        }
+
+        @Override
+        public void onServiceConnected(ComponentName name, IBinder service) {
+            try {
+                gatt = Class.forName(GATT + "$Stub").getMethod("asInterface", IBinder.class)
+                        .invoke(null, service);
+                if (!standing) standIn(adapter);
+                Log.i(TAG, "le: reached the GATT service of " + name.getPackageName());
+                answer(true);
+            } catch (Exception | LinkageError e) {
+                Log.i(TAG, "le: cannot use the GATT service: " + e);
+                gatt = null;
+                release(this);
+                giveUp();
+            }
+        }
+
+        @Override
+        public void onServiceDisconnected(ComponentName name) {
+            // The Bluetooth app went away. If it comes back, so does the connection.
+            gatt = null;
+        }
+
+        @Override
+        public void onBindingDied(ComponentName name) {
+            // Bluetooth was turned off, which ends the service for good. The
+            // next open(), when the radio is back, binds the new one.
+            gatt = null;
+            release(this);
+        }
+
+        @Override
+        public void onNullBinding(ComponentName name) {
+            Log.i(TAG, "le: the GATT service gave no interface");
+            release(this);
+            giveUp();
+        }
+    }
+
+    private static void release(ServiceConnection link) {
+        if (!bound) return;
+        bound = false;
+        try {
+            app.unbindService(link);
+        } catch (RuntimeException ignored) {
+            // already gone
+        }
+    }
+
+    /** Give the adapter a Bluetooth manager that knows where the GATT service is. */
+    private static void standIn(BluetoothAdapter adapter) throws Exception {
+        Class<?> type = Class.forName("android.bluetooth.IBluetoothManager");
+        final Object system = real;
+        Object stand = Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] {type},
+                (proxy, method, args) -> {
+                    if ("getBluetoothGatt".equals(method.getName())) return gatt;
+                    try {
+                        return method.invoke(system, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause() == null ? e : e.getCause();
+                    }
+                });
+        managerField().set(adapter, stand);
+        standing = true;
+        try {
+            // A scanner made before now would still ask the system's manager.
+            Field scanner = BluetoothAdapter.class.getDeclaredField("sBluetoothLeScanner");
+            scanner.setAccessible(true);
+            scanner.set(null, null);
+        } catch (NoSuchFieldException ignored) {
+            // not kept there on this version
+        }
+    }
+
+    /**
+     * Android 9 and 10 refuse an app's reflection on members outside the SDK,
+     * but not the platform's own, so the request to lift that goes through the
+     * platform's reflection.
+     */
+    private static void openNonSdk() throws Exception {
+        Method forName = Class.class.getDeclaredMethod("forName", String.class);
+        Method find = Class.class.getDeclaredMethod("getDeclaredMethod", String.class, Class[].class);
+        Class<?> vm = (Class<?>) forName.invoke(null, "dalvik.system.VMRuntime");
+        Method runtime = (Method) find.invoke(vm, "getRuntime", null);
+        Method exempt = (Method) find.invoke(vm, "setHiddenApiExemptions", new Class<?>[] {String[].class});
+        // Only what is used here, not everything.
+        exempt.invoke(runtime.invoke(null), new Object[] {new String[] {
+                "Landroid/bluetooth/BluetoothAdapter;",
+                "Landroid/bluetooth/IBluetoothManager",
+                "Landroid/bluetooth/IBluetoothGatt",
+        }});
+    }
+}
