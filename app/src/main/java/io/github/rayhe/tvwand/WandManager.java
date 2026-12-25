@@ -89,11 +89,15 @@ final class WandManager {
     private static final int NOT_ANSWERING = 5;
     private static final long WATCH_MS = 1_000;
     private static final long DEAF_MS = 4_000; // hearing nobody at all for this long is not normal
+    private static final long GENTLE_DEAF_MS = 12_000; // for a gentle scan, which listens half a second in five
     private static final long DEAF_MAX_MS = 5 * 60_000; // unless it goes on: then there is nobody to hear
     private static final long PENDING_MS = 4_000; // a waiting connection should have taken an awake wand by now
     private static final long GAP_MS = 5_000; // adverts further apart than this are not one waking
     private static final long ALIVE_MS = 4_000; // a wand that is there answers within this
     private static final long PING_AGAIN_MS = 60_000;
+    // Starting a scan takes a few milliseconds. This long means the Bluetooth service is behind with its work.
+    private static final long SLOW_START_MS = 700;
+    private static final long CATCH_UP_MS = 20_000;
     // A wand that comes and goes this fast, this many times in a row, has something wrong with it.
     private static final long FAINT_MS = 45_000;
     private static final int FAINTS = 3;
@@ -103,6 +107,16 @@ final class WandManager {
     private final Listener listener;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final BluetoothAdapter adapter;
+    /**
+     * Scan gently: a tenth of the time instead of all of it. A Portal's
+     * Bluetooth service needs some 20 ms for everything it hears, whoever sent
+     * it, and with fifty devices about a full-strength scan brings in half as
+     * much again as it can handle. It falls minutes behind, and then answers
+     * nothing in time: no scan can start and no wand connect. A wand calls ten
+     * times a second, so a gentle scan still finds one within five seconds, and
+     * one that is remembered does not need the scan at all.
+     */
+    private final boolean gentle;
 
     private final Map<String, Wand> wands = new LinkedHashMap<>();
     private final ArrayDeque<Wand> connectQueue = new ArrayDeque<>();
@@ -142,6 +156,7 @@ final class WandManager {
         this.listener = listener;
         BluetoothManager bm = ctx.getSystemService(BluetoothManager.class);
         this.adapter = bm == null ? null : bm.getAdapter();
+        this.gentle = LeAccess.needed(ctx, adapter);
         known.addAll(ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .getStringSet(PREF_KNOWN, Collections.emptySet()));
     }
@@ -166,7 +181,7 @@ final class WandManager {
 
     /** This wand has been in the circle. Where scans are not to be trusted, wait for it by address from now on. */
     private void remember(String id) {
-        if (!LeAccess.needed(ctx, adapter) || !known.add(id)) return;
+        if (!gentle || !known.add(id)) return;
         for (String old : new ArrayList<>(known)) {
             if (known.size() <= KNOWN_MAX) break;
             if (!wands.containsKey(old) || !wands.get(old).linked) known.remove(old);
@@ -212,6 +227,7 @@ final class WandManager {
         LeAccess.open(ctx, adapter, usable -> {
             if (!running || !adapter.isEnabled()) return;
             if (!usable) Log.i(TAG, "probe: Bluetooth LE could not be reached; scanning will say so");
+            if (!scanning) LeAccess.closeOthers(0); // what an earlier run of this app left open
             startScan();
             pumpKnown();
         });
@@ -297,7 +313,7 @@ final class WandManager {
     private int scanFailures;
     private long scanSince;
     private long heardAt; // when anything at all was last heard, wand or not
-    private long deafAfter = DEAF_MS;
+    private long deafAfter;
 
     private void startScan() {
         if (!running || scanning || !adapter.isEnabled()) return;
@@ -307,7 +323,8 @@ final class WandManager {
             main.postDelayed(this::startScan, SCAN_RETRY_MS);
             return;
         }
-        int[] v = VARIANTS[variant % VARIANTS.length];
+        int[] v = VARIANTS[variant % VARIANTS.length].clone();
+        if (gentle) v[0] = ScanSettings.SCAN_MODE_LOW_POWER;
         ScanSettings settings = new ScanSettings.Builder()
                 .setScanMode(v[0])
                 .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
@@ -323,8 +340,9 @@ final class WandManager {
                 + " offloadFilters=" + adapter.isOffloadedFilteringSupported()
                 + " offloadBatch=" + adapter.isOffloadedScanBatchingSupported()
                 + " multiAdv=" + adapter.isMultipleAdvertisementSupported());
+        long asked = SystemClock.elapsedRealtime();
         try {
-            scanner.startScan(filters, settings, scanCallback);
+            scanner.startScan(filters, settings, scanCallback); // waits for the service, two seconds at most
         } catch (RuntimeException e) {
             Log.i(TAG, "probe: startScan threw " + e);
             nextVariant();
@@ -332,6 +350,11 @@ final class WandManager {
         }
         scanning = true;
         scanSince = heardAt = SystemClock.elapsedRealtime();
+        if (gentle && scanSince - asked > SLOW_START_MS) {
+            Log.i(TAG, "the scan took " + (scanSince - asked) + " ms to start; the Bluetooth service is behind");
+            LeAccess.closeOthers(LeAccess.scanNumber(scanner, scanCallback));
+        }
+        if (deafAfter == 0) deafAfter = deafMs();
         main.removeCallbacks(watchScan);
         main.postDelayed(watchScan, WATCH_MS);
         listener.onStatus("scanning", "Looking for wands");
@@ -360,6 +383,10 @@ final class WandManager {
 
     private final Runnable watchScan = this::watchScan;
 
+    private long deafMs() {
+        return gentle ? GENTLE_DEAF_MS : DEAF_MS;
+    }
+
     /** Is the scan hearing anything? If not, clear up after earlier ones and start again. */
     private void watchScan() {
         if (!running || !scanning) return;
@@ -367,7 +394,7 @@ final class WandManager {
         if (connecting != null) heardAt = now; // the radio is busy with that
         long silent = now - heardAt;
         if (silent < deafAfter) {
-            if (silent < WATCH_MS && now - scanSince > 2 * DEAF_MS) deafAfter = DEAF_MS; // hearing well
+            if (silent < WATCH_MS && now - scanSince > 2 * deafMs()) deafAfter = deafMs(); // hearing well
             main.postDelayed(watchScan, WATCH_MS);
             return;
         }
@@ -394,6 +421,16 @@ final class WandManager {
         public void onScanFailed(int errorCode) {
             Log.i(TAG, "probe: scan failed code=" + errorCode + " variant=" + variant);
             scanning = false;
+            main.removeCallbacks(watchScan);
+            main.removeCallbacks(restartScan);
+            if (gentle && errorCode == SCAN_FAILED_APPLICATION_REGISTRATION_FAILED) {
+                // It did not answer in time, so it is busy, not unable. Asking again and
+                // again adds to its work: take away what can be taken away, and let it catch up.
+                LeAccess.closeOthers(0);
+                listener.onStatus("scan-busy", "Bluetooth is catching up. Wands can join in a moment.");
+                main.postDelayed(WandManager.this::begin, CATCH_UP_MS);
+                return;
+            }
             scanFailures++;
             if (scanFailures > VARIANTS.length) {
                 // Every configuration failed: this stack cannot scan at all.

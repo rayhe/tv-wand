@@ -61,6 +61,7 @@ final class LeAccess {
     private static final String TAG = "WandCircle";
     private static final String GATT = "android.bluetooth.IBluetoothGatt";
     private static final long WAIT_MS = 8_000;
+    private static final int MOST_SCANS = 32; // numbers the Bluetooth stack has to give
     private static final int LEFTOVERS = 4; // more than have been seen under one number
 
     private static final Handler main = new Handler(Looper.getMainLooper());
@@ -176,6 +177,26 @@ final class LeAccess {
             for (int i = 0; i < LEFTOVERS; i++) forget.invoke(service, number);
         } catch (Exception | LinkageError e) {
             Log.i(TAG, "le: cannot clear old scans: " + e);
+        }
+    }
+
+    /**
+     * Close every scan that nobody is listening to any more, except `mine` (or 0).
+     *
+     * A scan left open by an app that was killed keeps the radio at whatever
+     * strength it asked for, and the service goes on handling all it hears.
+     * Nothing else can scan on a device like this one, so any scan that is not
+     * the one running here is such a leftover. Closing one that does not exist
+     * does nothing.
+     */
+    static void closeOthers(int mine) {
+        Object service = gatt;
+        if (!standing || service == null) return;
+        try {
+            Method stop = Class.forName(GATT).getMethod("stopScan", int.class);
+            for (int n = 1; n <= MOST_SCANS; n++) if (n != mine) stop.invoke(service, n);
+        } catch (Exception | LinkageError e) {
+            Log.i(TAG, "le: cannot close old scans: " + e);
         }
     }
 

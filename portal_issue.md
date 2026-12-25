@@ -165,6 +165,16 @@ One more `IBluetoothGatt.unregisterScanner(id)` for the same number clears it at
 source is [`ContextMap.java`](https://android.googlesource.com/platform/packages/apps/Bluetooth/+/refs/tags/android-9.0.0_r1/src/com/android/bluetooth/gatt/ContextMap.java)
 and `GattService.unregisterScanner`.
 
+## And: a full-strength scan overruns the Bluetooth service
+
+With about 55 LE devices in range, one `SCAN_MODE_LOW_LATENCY` scan keeps a thread of
+`com.android.bluetooth` at 100% of a core, and it still handles only around 50 advertisements a
+second. We measured the delay by the time from `startScan` to `onScannerRegistered`: 8 seconds after
+16 seconds of scanning, and 4.5 minutes after 10 minutes. From then on every `startScan` fails with
+`SCAN_FAILED_APPLICATION_REGISTRATION_FAILED`, because the framework waits only 2 seconds for the
+answer, and connections are reported minutes after they were made. It recovers once the scan is
+stopped and the queue has drained. `SCAN_MODE_LOW_POWER` uses about 5% of a core.
+
 ## Suggested fix
 
 Declare the feature. Either add one line beside the existing Bluetooth line in

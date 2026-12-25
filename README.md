@@ -47,9 +47,16 @@ It was written for Android 9 and would not work from Android 11 on.
 Android 9 has a second trap. An app that is killed while it scans, as every `adb install` does, can
 leave its entry in the Bluetooth service's list. The next scan may be given the same number, and then
 everything heard goes to the dead entry: the scan runs, nothing reports an error, and no wand is ever
-found. So the app watches its own scan. If it hears nothing from anybody for four seconds it clears
-that number's leftovers and starts again (`scan 6 has heard nothing for 4 s` in the log). On a Portal
+found. So the app watches its own scan. If it hears nothing from anybody for a few seconds it clears
+that number's leftovers and starts again (`scan 6 has heard nothing for 12 s` in the log). On a Portal
 it also remembers every wand that has joined, and waits for those by address as well.
+
+And a third: the Portal's Bluetooth service takes about 20 ms over each thing it hears. With some
+fifty devices in range, a full-strength scan (`SCAN_MODE_LOW_LATENCY`) brings in half as much again
+as it can handle. It falls minutes behind and answers nothing in time, so scans are refused with
+error 2 and wands cannot connect. There the app scans gently (`SCAN_MODE_LOW_POWER`, about 5% of one
+processor core instead of all of it), closes any scan an earlier run left open, and if the service is
+busy says so and waits for it.
 
 ### An always-on wand display
 
