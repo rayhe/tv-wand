@@ -178,9 +178,12 @@ gold ring ("Tap to allow the camera"), and tapping it puts the question again, w
   one before it is at work.
 - *Staying on the person* (`people.js`, `ar.js`). A look takes longer than a frame lasts, so the
   picture is shown a fraction of a second late and the costume is drawn for the moment that frame was
-  taken. It does not trail behind.
+  taken. It does not trail behind. With several people in the room the tracker misses somebody in one
+  look out of three, so whoever goes missing is remembered for eight seconds, and comes back in the
+  same costume with the same wand.
 - *Whose wand is whose* (`pairing.js`). A wand says how it turns and the camera sees how each hand
-  moves; the wand is in the hand that does the same thing at the same time. A second or two of waving
+  moves; the wand is in the hand that does the same thing at the same time. Between two looks a hand
+  is only known by where it got to, so the wand is measured by the same stretch of time. A second or two of waving
   settles it. A wand whose movement matches nobody in view is left without an owner, and so is one
   that several people match because they are all waving in step.
 - *Setting the wand straight* (`calibrate.js`). A wand knows up from down but not which way it faces.

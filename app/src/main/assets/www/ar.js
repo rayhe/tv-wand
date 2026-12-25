@@ -274,7 +274,7 @@ export function startAr({ stage, players, permission, onState = () => {}, onShow
     camera.video.srcObject = null;
     camera.video.remove();
     camera = null;
-    people.list = [];
+    people.forget();
     dropMatches();
     dark = 0;
     show(false);
@@ -341,7 +341,7 @@ export function startAr({ stage, players, permission, onState = () => {}, onShow
   function glanced(bright) {
     dark = bright < DARK ? dark + 1 : 0;
     if (dark === 2) {
-      people.list = [];
+      people.forget();
       dropMatches();
       dressedAt = -Infinity;
       show(false);
@@ -437,7 +437,7 @@ export function startAr({ stage, players, permission, onState = () => {}, onShow
 
   function match(now) {
     const here = wandsHeld();
-    const held = pairing.match(here.map((p) => ({ id: p.wand.id, motion: entry(p).motion })), people.list, now);
+    const held = pairing.match(here.map((p) => ({ id: p.wand.id, motion: entry(p).motion })), people.list, now, people.away);
     const votes = [];
     for (const [player, w] of wands) {
       const m = held.get(player.wand.id) ?? null;
@@ -464,6 +464,12 @@ export function startAr({ stage, players, permission, onState = () => {}, onShow
   /** A costume for somebody without a wand: the same again for whoever comes next, in a robe nobody else has on. */
   function spare(me) {
     const others = [...wardrobe.values()].filter((c) => c !== me);
+    const person = people.get(me.person);
+    const before = person?.spare; // somebody who was only out of view for a moment gets their own back
+    if (before && !others.some((c) => c.slot === before.slot || c.outfit.design.robe === before.design.robe)) {
+      me.slot = before.slot;
+      return before.design;
+    }
     let slot = 0;
     while (others.some((c) => c.slot === slot)) slot++;
     me.slot = slot;
@@ -472,6 +478,7 @@ export function startAr({ stage, players, permission, onState = () => {}, onShow
     const kind = slot % 2 ? 'witch' : 'wizard'; // by turns, not by looking at anybody
     let design = designFor(`guest ${slot}`, kind);
     for (let i = 1; robes.has(design.robe) && i < 30; i++) design = designFor(`guest ${slot}.${i}`, kind);
+    if (person) person.spare = { slot, design };
     return design;
   }
 

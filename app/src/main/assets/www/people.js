@@ -21,10 +21,14 @@ export const JOINTS = 33;
 export const FIELDS = 7;
 
 const KEEP = 12; // looks remembered per person
-const LOST_MS = 900; // not seen for this long: gone
+const LOST_MS = 1100; // not seen for this long: gone from the picture (with several people a look or three can miss one)
+const AWAY_MS = 8000; // ...but still known, should they come back
 const AHEAD_MS = 110; // how far past the last look a position is guessed
 const MIN_TORSO = 0.07; // of the picture's height: smaller is too far away to dress
-const LARGEST_STEP = 1.1; // torso lengths a person can move between two looks
+const STEP = 0.7; // torso lengths a person can seem to move from one look to the next...
+const PACE = 2.2; // ...and how many more for every second between them
+const LARGEST_STEP = 2.6;
+const RETURN_STEP = 4; // from where somebody was last seen to where they turn up again
 
 /** How the picture lies on the screen (filling it, edges cropped) and how the screen lies in the scene. */
 export class View {
@@ -81,7 +85,7 @@ class Person {
     this.lastAt = 0;
     this.scale = 0; // screen heights per metre, smoothed
     this.middle = [0, 0]; // of the torso, in picture heights: for telling people apart
-    this.torso = 0.3;
+    this.torso = 0.3; // its length, at its longest of late: it looks short in somebody who bends
     this.filters = Array.from({ length: JOINTS * 3 }, (_, i) => new Smooth(i % 3 === 2 ? 0.7 : 2.2, i % 3 === 2 ? 0.6 : 9));
   }
 
@@ -119,7 +123,17 @@ class Person {
     if (!this.firstAt) this.firstAt = t;
     this.lastAt = t;
     this.middle = seen.middle;
-    this.torso = seen.torso;
+    this.torso = this.looks.length > 1 ? Math.max(seen.torso, this.torso + (seen.torso - this.torso) * (1 - Math.exp(-dt / 2))) : seen.torso;
+  }
+
+  /** Seen again after a while. Where they were before is no guide to how they got here. */
+  comeBack() {
+    this.looks = [];
+    this.lastAt = 0;
+    for (const f of this.filters) {
+      f.x = null;
+      f.dx = 0;
+    }
   }
 
   /** Where every joint was at time t: a Float32Array of x y z seen, reused by the next call. */
@@ -153,6 +167,7 @@ export class People {
   constructor(view) {
     this.view = view;
     this.list = [];
+    this.away = []; // out of the picture, not yet forgotten
   }
 
   /**
@@ -167,29 +182,38 @@ export class People {
       if (Math.max(at(J.shoulderL, 3), at(J.shoulderR, 3)) < 0.5) continue;
       const mid = (i, j) => [((at(i, 0) + at(j, 0)) / 2) * this.view.picture, (at(i, 1) + at(j, 1)) / 2];
       const s = mid(J.shoulderL, J.shoulderR), h = mid(J.hipL, J.hipR);
-      const torso = Math.hypot(s[0] - h[0], s[1] - h[1]);
-      if (torso < MIN_TORSO) continue;
+      const across = Math.hypot((at(J.shoulderL, 0) - at(J.shoulderR, 0)) * this.view.picture, at(J.shoulderL, 1) - at(J.shoulderR, 1));
+      if (Math.hypot(s[0] - h[0], s[1] - h[1]) < MIN_TORSO) continue;
+      const torso = Math.max(Math.hypot(s[0] - h[0], s[1] - h[1]), across * 1.3);
       const middle = [(s[0] + h[0]) / 2, (s[1] + h[1]) / 2];
       // The tracker sometimes reports one person twice.
       if (seen.some((o) => Math.hypot(o.middle[0] - middle[0], o.middle[1] - middle[1]) < 0.3 * torso)) continue;
       seen.push({ raw, middle, torso });
     }
-    // Nearest first, so a crossing pair is matched the likelier way round.
+    // Nearest first, so a crossing pair is matched the likelier way round, and
+    // somebody coming back is not taken for the neighbour who was just missed.
     const pairs = [];
-    for (const person of this.list) {
-      if (t <= person.lastAt) continue;
+    const consider = (person, reach, extra) => {
+      if (t <= person.lastAt) return;
       for (const s of seen) {
         const step = Math.hypot(s.middle[0] - person.middle[0], s.middle[1] - person.middle[1]) / Math.max(s.torso, person.torso);
         const growth = Math.abs(Math.log(s.torso / person.torso));
-        if (step < LARGEST_STEP) pairs.push({ person, s, cost: step + growth * 0.5 });
+        if (step < reach) pairs.push({ person, s, cost: step + growth * 0.5 + extra });
       }
-    }
+    };
+    for (const person of this.list) consider(person, Math.min(LARGEST_STEP, STEP + (PACE * (t - person.lastAt)) / 1000), 0);
+    for (const person of this.away) consider(person, RETURN_STEP, 0.3);
     pairs.sort((a, b) => a.cost - b.cost);
     const done = new Set();
     for (const { person, s } of pairs) {
       if (done.has(person) || done.has(s)) continue;
       done.add(person);
       done.add(s);
+      if (this.away.includes(person)) {
+        this.away = this.away.filter((p) => p !== person);
+        person.comeBack();
+        this.list.push(person);
+      }
       person.take(t, s.raw, s, this.view);
     }
     for (const s of seen) {
@@ -198,12 +222,25 @@ export class People {
       person.take(t, s.raw, s, this.view);
       this.list.push(person);
     }
-    this.list = this.list.filter((p) => t - p.lastAt < LOST_MS);
+    this._part(t, LOST_MS);
   }
 
-  /** Forget people nobody has reported for a while (when no looks are arriving at all). */
-  expire(now) {
-    this.list = this.list.filter((p) => now - p.lastAt < LOST_MS + 600);
+  /** The same when no looks are arriving at all. */
+  expire(now) { this._part(now, LOST_MS + 600); }
+
+  _part(now, lost) {
+    const here = (p) => now - p.lastAt < lost;
+    if (!this.list.every(here)) {
+      this.away.push(...this.list.filter((p) => !here(p) && p.looks.length > 1));
+      this.list = this.list.filter(here);
+    }
+    if (this.away.length) this.away = this.away.filter((p) => now - p.lastAt < AWAY_MS);
+  }
+
+  /** Nobody is there, and whoever comes next is somebody new. */
+  forget() {
+    this.list = [];
+    this.away = [];
   }
 
   get(id) { return this.list.find((p) => p.id === id) ?? null; }

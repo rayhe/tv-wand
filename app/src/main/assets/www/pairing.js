@@ -15,11 +15,13 @@ const WINDOW = 80; // compared: 4 s
 const LAGS = [-1, 0, 1, 2, 3, 4]; // the camera is behind the wand by up to this many bins
 const FLIPPED = 0.1; // taken off a likeness that only works with the wand's ends swapped
 const BUSY = 0.55; // rad/s: a wand turning less than this on average says nothing
+const LONGEST_MS = 750; // between two looks at a hand; over longer it can have been anywhere
 const REACH = 0.38; // metres of hand travel that go with a radian of wand
 
 // In simulated waving a wand and the hand holding it come out at about 0.9, and
-// a hand that has nothing to do with it nearly always below 0.5.
-const SURE = 0.58; // likeness it takes to say a wand is in a hand...
+// a hand that has nothing to do with it nearly always below 0.5, or 0.6 when
+// there are only three looks a second (several people on a Portal).
+const SURE = 0.64; // likeness it takes to say a wand is in a hand...
 const CLEAR = 0.12; // ...and by how much it must beat the next person's
 const SWITCH = 0.18; // and to take it out of a hand it was thought to be in
 const SWITCH_LOOKS = 5; // for this many looks running
@@ -32,15 +34,18 @@ class Series {
     this.width = width;
     this.v = new Float32Array(BINS * width);
     this.bin = new Int32Array(BINS).fill(-1);
+    this.part = new Int32Array(BINS); // bins with the same number were measured in one go
   }
 
-  set(bin, values) {
+  set(bin, values, part = bin) {
     const i = ((bin % BINS) + BINS) % BINS;
     this.bin[i] = bin;
+    this.part[i] = part;
     for (let c = 0; c < this.width; c++) this.v[i * this.width + c] = values[c];
   }
 
   has(bin) { return this.bin[((bin % BINS) + BINS) % BINS] === bin; }
+  partOf(bin) { return this.part[((bin % BINS) + BINS) % BINS]; }
   get(bin, c) { return this.v[(((bin % BINS) + BINS) % BINS) * this.width + c]; }
 }
 
@@ -98,13 +103,13 @@ class HandMotion {
     const arm = forearm(p, side);
     const prev = this.last;
     this.last = { t, rel, arm };
-    if (!prev || t - prev.t > 450 || t <= prev.t) return;
+    if (!prev || t - prev.t > LONGEST_MS || t <= prev.t) return;
     const dt = (t - prev.t) / 1000;
     const right = (rel[0] - prev.rel[0]) / dt / REACH;
     const up = (rel[1] - prev.rel[1]) / dt / REACH;
     const turn = Math.hypot(arm[0] - prev.arm[0], arm[1] - prev.arm[1], arm[2] - prev.arm[2]) / dt;
     const row = [Math.hypot(right, up) + turn * 0.4, up, -right]; // the screen's left is their left
-    for (let bin = Math.floor(prev.t / BIN_MS); bin < Math.floor(t / BIN_MS); bin++) this.series.set(bin, row);
+    for (let bin = Math.floor(prev.t / BIN_MS); bin < Math.floor(t / BIN_MS); bin++) this.series.set(bin, row, Math.floor(prev.t / BIN_MS));
   }
 }
 
@@ -117,13 +122,27 @@ export function likeness(wand, hand, now) {
     let n = 0;
     for (let c = 0; c < 3; c++) {
       let sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0, k = 0;
+      // Two looks at a hand say what it did on the whole in between, so that
+      // is what the wand is asked for too: not every flick of it.
+      let part = null, held = 0, y = 0, m = 0;
+      const add = () => {
+        if (!m) return;
+        let x = held / m;
+        if (c === 0) { x = Math.log1p(x); y = Math.log1p(y); }
+        sx += x * m; sy += y * m; sxx += x * x * m; syy += y * y * m; sxy += x * y * m; k += m;
+        held = m = 0;
+      };
       for (let b = end - WINDOW; b < end; b++) {
         if (!wand.has(b - 1) || !wand.has(b) || !wand.has(b + 1) || !hand.has(b + lag)) continue;
-        let x = (wand.get(b - 1, c) + wand.get(b, c) + wand.get(b + 1, c)) / 3;
-        let y = hand.get(b + lag, c);
-        if (c === 0) { x = Math.log1p(x); y = Math.log1p(y); }
-        sx += x; sy += y; sxx += x * x; syy += y * y; sxy += x * y; k++;
+        if (hand.partOf(b + lag) !== part) {
+          add();
+          part = hand.partOf(b + lag);
+          y = hand.get(b + lag, c);
+        }
+        held += (wand.get(b - 1, c) + wand.get(b, c) + wand.get(b + 1, c)) / 3;
+        m++;
       }
+      add();
       if (k < WINDOW * 0.4) continue;
       n++;
       const vx = sxx - (sx * sx) / k, vy = syy - (sy * sy) / k;
@@ -167,17 +186,19 @@ export class Pairing {
    * Work out who holds what. Call a few times a second.
    * @param wands [{ id, motion: WandMotion }] the wands in somebody's hand
    * @param people from People.list
+   * @param away from People.away: what is known of their hands is kept until they are back
    * @returns this.held
    */
-  match(wands, people, now) {
-    const alive = new Set(people.flatMap((p) => [`${p.id}:L`, `${p.id}:R`]));
+  match(wands, people, now, away = []) {
+    const handsOf = (some) => new Set(some.flatMap((p) => [`${p.id}:L`, `${p.id}:R`]));
+    const here = handsOf(people), alive = handsOf([...people, ...away]);
     for (const key of this.hands.keys()) if (!alive.has(key)) this.hands.delete(key);
     const ids = new Set(wands.map((w) => w.id));
     for (const key of this.belief.keys()) {
       const [wand, hand] = key.split('|');
       if (!ids.has(wand) || !alive.has(hand)) this.belief.delete(key);
     }
-    for (const [wand, h] of this.held) if (!ids.has(wand) || !alive.has(`${h.person}:${h.side}`)) this.held.delete(wand);
+    for (const [wand, h] of this.held) if (!ids.has(wand) || !here.has(`${h.person}:${h.side}`)) this.held.delete(wand);
 
     const offers = [];
     for (const { id, motion } of wands) {
@@ -240,10 +261,11 @@ export class Pairing {
       this.doubts.delete(o.wand);
       taken.add(o.person);
     }
-    // One wand and one person left over: it is theirs, unless they move nothing like it.
+    // One wand and one person left over: it is theirs, unless they move nothing
+    // like it, or there was somebody else a moment ago.
     const wandsLeft = wands.filter((w) => !this.held.has(w.id));
     const peopleLeft = people.filter((p) => !taken.has(p.id));
-    if (wandsLeft.length === 1 && peopleLeft.length === 1) {
+    if (wandsLeft.length === 1 && peopleLeft.length === 1 && !away.length) {
       const { id } = wandsLeft[0];
       const person = peopleLeft[0];
       const mine = offers.filter((o) => o.wand === id && o.person === person.id);
