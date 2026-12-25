@@ -173,7 +173,7 @@ second. We measured the delay by the time from `startScan` to `onScannerRegister
 16 seconds of scanning, and 4.5 minutes after 10 minutes. From then on every `startScan` fails with
 `SCAN_FAILED_APPLICATION_REGISTRATION_FAILED`, because the framework waits only 2 seconds for the
 answer, and connections are reported minutes after they were made. It recovers once the scan is
-stopped and the queue has drained. `SCAN_MODE_LOW_POWER` uses about 5% of a core.
+stopped and the queue has drained. `SCAN_MODE_LOW_POWER` uses about 20% of a core.
 
 ## Suggested fix
 

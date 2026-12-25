@@ -54,7 +54,7 @@ it also remembers every wand that has joined, and waits for those by address as 
 And a third: the Portal's Bluetooth service takes about 20 ms over each thing it hears. With some
 fifty devices in range, a full-strength scan (`SCAN_MODE_LOW_LATENCY`) brings in half as much again
 as it can handle. It falls minutes behind and answers nothing in time, so scans are refused with
-error 2 and wands cannot connect. There the app scans gently (`SCAN_MODE_LOW_POWER`, about 5% of one
+error 2 and wands cannot connect. There the app scans gently (`SCAN_MODE_LOW_POWER`, about 20% of one
 processor core instead of all of it), closes any scan an earlier run left open, and if the service is
 busy says so and waits for it.
 
