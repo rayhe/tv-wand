@@ -6,10 +6,11 @@
 // leaves the device. A frame is looked at once and thrown away.
 //
 // In:  { start: { files, people } }            load the tracker, for up to this many people
-//      { frame: ImageBitmap, t, lights }       look at a frame; lights: [{ id, x, y, r }] places
-//                                              (0..1 of the picture, r of its height) to look for
-//                                              the light on a wand's tip
-// Out: { ready }, { failed }, { t, people, lights, ms }
+//      { frame, t, lights, glance, only }      look at a frame (VideoFrame or ImageBitmap); lights:
+//                                              [{ id, x, y, r }] places (0..1 of the picture, r of
+//                                              its height) to look for the light on a wand's tip;
+//                                              glance: also say how bright it gets; only: just that
+// Out: { ready }, { failed }, { t, people, lights, ms, bright }
 //      people: Float32Array(33 * 7) each, see people.js FIELDS
 
 /* global importScripts */
@@ -18,6 +19,7 @@ const SPOT = 48; // pixels each place is scaled to
 let tracker = null;
 let spots = null; // a small canvas the places are copied to
 let pen = null;
+let tiny = null;
 
 self.onmessage = async ({ data }) => {
   if (data.start) {
@@ -42,10 +44,16 @@ self.onmessage = async ({ data }) => {
     }
     return;
   }
-  const { frame, t, lights } = data;
+  const { frame, t, lights, glance, only } = data;
   const began = performance.now();
   let people = [];
   let found = [];
+  const bright = glance ? brightest(frame) : null;
+  if (only) {
+    frame.close();
+    postMessage({ t, only, bright });
+    return;
+  }
   try {
     const seen = tracker.detectForVideo(frame, t);
     people = seen.landmarks.map((joints, i) => {
@@ -62,8 +70,15 @@ self.onmessage = async ({ data }) => {
     postMessage({ stumbled: String(err?.message ?? err) });
   }
   frame.close();
-  postMessage({ t, people, lights: found, ms: performance.now() - began }, people.map((p) => p.buffer));
+  postMessage({ t, people, lights: found, bright, ms: performance.now() - began }, people.map((p) => p.buffer));
 };
+
+/** The strongest colour anywhere in the picture, 0..255. */
+function brightest(frame) {
+  tiny ??= new OffscreenCanvas(16, 9).getContext('2d', { willReadFrequently: false });
+  tiny.drawImage(frame, 0, 0, 16, 9);
+  return tiny.getImageData(0, 0, 16, 9).data.reduce((a, v, i) => (i % 4 === 3 ? a : Math.max(a, v)), 0);
+}
 
 /** The brightest small spot in each place, if one stands out from its surroundings. */
 function lookForLights(frame, places) {
@@ -75,8 +90,9 @@ function lookForLights(frame, places) {
   pen.fillStyle = '#000';
   pen.fillRect(0, 0, spots.width, SPOT);
   places.forEach(({ x, y, r }, i) => {
-    const side = 2 * r * frame.height;
-    pen.drawImage(frame, x * frame.width - side / 2, y * frame.height - side / 2, side, side, i * SPOT, 0, SPOT, SPOT);
+    const w = frame.displayWidth ?? frame.width, h = frame.displayHeight ?? frame.height;
+    const side = 2 * r * h;
+    pen.drawImage(frame, x * w - side / 2, y * h - side / 2, side, side, i * SPOT, 0, SPOT, SPOT);
   });
   const px = pen.getImageData(0, 0, n * SPOT, SPOT).data;
   const out = [];

@@ -4,12 +4,14 @@
 
 import * as THREE from 'three';
 import { glowMap, hashString } from './avatar.js';
+import { discard, fuse } from './fuse.js';
 
 const SPACING = 1.75; // metres between neighbours, at the front of the arc
 const ARC_RADIUS = 3.6; // how far back the arc curves at small head counts
 const MAX_ARC = 1.8; // radians of arc before the radius grows instead (~103°)
 const CAMERA_FOV = 36;
 const FOG = 0.026;
+const AR_WIDTH = 1280; // pixels drawn across in AR mode: as many as the camera's picture has
 
 // ---------- Particles: one shared additive point cloud ----------
 
@@ -167,7 +169,6 @@ function srgb(hex) {
 export class Stage {
   constructor(canvas) {
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.15;
 
@@ -190,8 +191,8 @@ export class Stage {
     this.shiftTarget = 0;
     this.nextMeteorAt = 4;
 
-    this._buildWorld();
     this.particles = new Particles(this.scene);
+    this._buildWorld();
 
     window.addEventListener('resize', () => this._resize());
     this._resize();
@@ -362,7 +363,7 @@ export class Stage {
     this.runes = new THREE.Group();
     this.runes.position.y = 0.006;
     const runeMat = new THREE.MeshBasicMaterial({
-      color: 0x8f6bff, transparent: true, opacity: 0.55, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
+      color: 0x8f6bff, transparent: true, opacity: 0.55, blending: THREE.AdditiveBlending, depthWrite: false,
     });
     this.runeMat = runeMat;
     for (const [a, b] of [[4.4, 4.5], [3.25, 3.3], [4.85, 4.88]]) {
@@ -388,12 +389,14 @@ export class Stage {
       }
       this.runes.add(g);
     }
+    this.runes.add(fuse(this.runes, { only: runeMat }));
     s.add(this.runes);
 
     // Standing stones in an arc behind the stage.
     const stoneMat = new THREE.MeshStandardMaterial({ color: 0x3a3552, roughness: 1, flatShading: true });
     const glyphMat = new THREE.MeshBasicMaterial({ color: 0x7fd1ff, transparent: true, opacity: 0.7, blending: THREE.AdditiveBlending, depthWrite: false });
     const count = 11;
+    const stones = new THREE.Group();
     for (let i = 0; i < count; i++) {
       const ang = THREE.MathUtils.degToRad(196 + (i / (count - 1)) * 148);
       const R = 8.6 + Math.sin(i * 2.3) * 0.5;
@@ -410,26 +413,33 @@ export class Stage {
       stone.position.set(Math.cos(ang) * R, h / 2 - 0.2, Math.sin(ang) * R);
       stone.lookAt(0, h / 2 - 0.2, 0);
       stone.rotation.z += Math.sin(i * 1.7) * 0.06;
-      s.add(stone);
+      stones.add(stone);
       if (i % 3 === 1) {
         const glyph = new THREE.Mesh(new THREE.PlaneGeometry(0.16, 0.5), glyphMat);
         glyph.position.set(0, h * 0.12, 0.26);
         stone.add(glyph);
       }
     }
+    s.add(fuse(stones, { only: glyphMat }), fuse(stones, { only: stoneMat }));
 
-    // Drifting wisps of light.
+    // Drifting wisps of light: a cloud of their own, drawn like the spells'.
     this.wisps = [];
-    const wispColors = [0xffd27a, 0x7fd1ff, 0xb48cff, 0x9effc8];
+    const wispColors = ['#ffd27a', '#7fd1ff', '#b48cff', '#9effc8'].map(srgb);
+    const cloud = new THREE.BufferGeometry();
+    this.wispAt = new THREE.BufferAttribute(new Float32Array(26 * 3), 3).setUsage(THREE.DynamicDrawUsage);
+    this.wispColor = new THREE.BufferAttribute(new Float32Array(26 * 4), 4).setUsage(THREE.DynamicDrawUsage);
+    cloud.setAttribute('position', this.wispAt);
+    cloud.setAttribute('aColor', this.wispColor);
+    cloud.setAttribute('aSize', new THREE.BufferAttribute(new Float32Array(26), 1));
+    const wispCloud = new THREE.Points(cloud, this.particles.material);
+    wispCloud.frustumCulled = false;
+    s.add(wispCloud);
     for (let i = 0; i < 26; i++) {
-      const sp = new THREE.Sprite(new THREE.SpriteMaterial({
-        map: glowMap(), color: wispColors[i % wispColors.length], transparent: true, opacity: 0.8,
-        depthWrite: false, blending: THREE.AdditiveBlending,
-      }));
-      sp.scale.setScalar(rand(0.12, 0.28));
-      s.add(sp);
+      const c = wispColors[i % wispColors.length];
+      this.wispColor.setXYZW(i, c.r, c.g, c.b, 0.8);
+      cloud.attributes.aSize.setX(i, rand(0.12, 0.28));
       this.wisps.push({
-        sp, r: rand(2.5, 9), ang: rand(0, Math.PI * 2), speed: rand(0.03, 0.12) * (Math.random() < 0.5 ? -1 : 1),
+        r: rand(2.5, 9), ang: rand(0, Math.PI * 2), speed: rand(0.03, 0.12) * (Math.random() < 0.5 ? -1 : 1),
         y: rand(0.6, 4.5), bob: rand(0.2, 0.6), phase: rand(0, 10),
       });
     }
@@ -448,6 +458,7 @@ export class Stage {
 
     // Two fire bowls at the back of the stage.
     this.fires = [];
+    const bowls = new THREE.Group();
     const bowlMat = new THREE.MeshStandardMaterial({ color: 0x241f36, roughness: 0.9, flatShading: true });
     for (const x of [-3.7, 3.7]) {
       const stand = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.16, 1.0, 6), bowlMat);
@@ -458,9 +469,11 @@ export class Stage {
         map: glowMap(), color: 0xff9a3c, transparent: true, opacity: 0.9, depthWrite: false, blending: THREE.AdditiveBlending,
       }));
       glow.position.set(x, 1.42, -2.7);
-      s.add(stand, bowl, glow);
+      bowls.add(stand, bowl);
+      s.add(glow);
       this.fires.push({ at: new THREE.Vector3(x, 1.24, -2.7), glow, acc: 0, phase: rand(0, 10) });
     }
+    s.add(fuse(bowls, { only: bowlMat }));
     this.fireCols = ['#ff4a12', '#ff8a1e', '#ffc850', '#ff6a00'].map(srgb);
   }
 
@@ -506,7 +519,7 @@ export class Stage {
     } else {
       this.camera.position.copy(this.camPos);
     }
-    this._applyShift();
+    this._resize();
     this._layout(1);
   }
 
@@ -575,6 +588,9 @@ export class Stage {
     const el = this.renderer.domElement;
     const w = el.clientWidth || window.innerWidth;
     const h = el.clientHeight || window.innerHeight;
+    // Drawing the camera's picture any finer than it is only takes time.
+    const fine = Math.min(window.devicePixelRatio || 1, 1.5);
+    this.renderer.setPixelRatio(this.ar ? Math.min(fine, AR_WIDTH / w) : fine);
     this.renderer.setSize(w, h, false);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
@@ -594,7 +610,7 @@ export class Stage {
     for (let i = this.avatars.length - 1; i >= 0; i--) {
       const a = this.avatars[i];
       if (a.leftOver) {
-        this.scene.remove(a.root);
+        discard(a.root);
         this.avatars.splice(i, 1);
       }
     }
@@ -623,11 +639,12 @@ export class Stage {
     this.runes.rotation.y += dt * 0.04;
     this.runeMat.opacity = 0.42 + 0.14 * Math.sin(t * 1.3);
     this.starGroups.forEach((m, i) => { m.opacity = 0.65 + 0.35 * Math.sin(t * (0.9 + i * 0.4) + i * 2); });
-    for (const w of this.wisps) {
+    this.wisps.forEach((w, i) => {
       w.ang += w.speed * dt;
-      w.sp.position.set(Math.cos(w.ang) * w.r, w.y + Math.sin(t * 0.7 + w.phase) * w.bob, Math.sin(w.ang) * w.r - 1.5);
-      w.sp.material.opacity = 0.5 + 0.35 * Math.sin(t * 1.9 + w.phase);
-    }
+      this.wispAt.setXYZ(i, Math.cos(w.ang) * w.r, w.y + Math.sin(t * 0.7 + w.phase) * w.bob, Math.sin(w.ang) * w.r - 1.5);
+      this.wispColor.setW(i, 0.5 + 0.35 * Math.sin(t * 1.9 + w.phase));
+    });
+    this.wispAt.needsUpdate = this.wispColor.needsUpdate = true;
     this.warmLight.intensity = 5.5 + Math.sin(t * 7.3) * 0.4 + Math.sin(t * 13.1) * 0.25;
     this.skyUniforms.uTime.value = t;
     for (const m of this.mist) {
@@ -726,7 +743,7 @@ export class Stage {
   _ring(center, hex, reach = 2.6, dur = 0.9) {
     const ring = new THREE.Mesh(
       new THREE.RingGeometry(0.82, 1, 48),
-      new THREE.MeshBasicMaterial({ color: hex, transparent: true, opacity: 0.8, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }),
+      new THREE.MeshBasicMaterial({ color: hex, transparent: true, opacity: 0.8, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide, forceSinglePass: true }),
     );
     ring.rotation.x = -Math.PI / 2;
     ring.position.set(center.x, center.y + 0.02, center.z);

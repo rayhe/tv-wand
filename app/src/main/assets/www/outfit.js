@@ -1,18 +1,26 @@
 // outfit.js — a witch's or wizard's costume, worn by a person in the camera's picture.
 //
-// A hat, a robe that hangs open at the front over the person's own clothes,
-// sleeves, and a beard for the wizards: the same colours and the same hat as
-// the avatar the wand has in the circle (avatar.js). It is put on the joints
-// people.js reports, in metres, in front of the camera's picture.
+// A hat, a robe closed over the chest and open below the waist, sleeves, and a
+// beard for the wizards: the same colours and the same hat as the avatar the
+// wand has in the circle (avatar.js). It is put on the joints people.js
+// reports, in metres, in front of the camera's picture.
+//
+// The score is part of the robe: its front is a piece of cloth of its own, with
+// a star, the number of spells won in it, and the wizard's name embroidered on
+// it. It bends, turns and is lit with the rest.
 //
 // To the stage it is just another caster: it has a root, a design and a wand
 // tip, so every spell, trail and shower of stars works on it as on an Avatar.
 
 import * as THREE from 'three';
 import { beardFor, glowMap, hatFor, mat } from './avatar.js';
+import { discard, fuse } from './fuse.js';
 import { J, forearm, handAt } from './people.js';
 
-const GAP = 0.46; // half the angle the robe stands open at the front, radians
+const GAP = 0.46; // half the angle the skirt stands open at the front, radians
+const CHEST = 0.8; // half the angle the embroidered front goes round
+const LOOM = [512, 640]; // pixels of its cloth
+const GLOW = 0.22; // of its own colours the front gives off, to be readable in a dim room
 const DOWN = new THREE.Vector3(0, -1, 0);
 
 const easeOutBack = (t) => 1 + 2.70158 * (t - 1) ** 3 + 1.70158 * (t - 1) ** 2;
@@ -24,12 +32,120 @@ function open(points, material, gap = GAP, segments = 18) {
 }
 
 /** The bands down both edges of the opening. */
-function edges(points, material, width = 0.13) {
+function edges(points, material, gap = GAP, width = 0.13) {
   const g = new THREE.Group();
   const pts = points.map(([r, y]) => new THREE.Vector2(r * 1.015, y));
-  g.add(new THREE.Mesh(new THREE.LatheGeometry(pts, 1, GAP, width), material));
-  g.add(new THREE.Mesh(new THREE.LatheGeometry(pts, 1, 2 * Math.PI - GAP - width, width), material));
+  g.add(new THREE.Mesh(new THREE.LatheGeometry(pts, 1, gap, width), material));
+  g.add(new THREE.Mesh(new THREE.LatheGeometry(pts, 1, 2 * Math.PI - gap - width, width), material));
   return g;
+}
+
+/** The robe's front: a curved piece between the shoulders and the waist, for a picture that fills it. */
+function front(points) {
+  const g = new THREE.LatheGeometry(points.map(([r, y]) => new THREE.Vector2(r, y)), 12, -CHEST, 2 * CHEST);
+  const low = points[0][1], high = points[points.length - 1][1];
+  const { position, uv } = g.attributes;
+  for (let i = 0; i < uv.count; i++) uv.setY(i, (position.getY(i) - low) / (high - low));
+  return g;
+}
+
+const css = (hex, lighter = 0) => `#${new THREE.Color(hex).lerp(new THREE.Color(lighter < 0 ? 0 : 0xffffff), Math.abs(lighter)).getHexString()}`;
+
+function star(g, x, y, r, inner = 0.46) {
+  g.beginPath();
+  for (let i = 0; i < 10; i++) {
+    const a = (i * Math.PI) / 5 - Math.PI / 2;
+    const d = i % 2 ? r * inner : r;
+    g.lineTo(x + Math.cos(a) * d, y + Math.sin(a) * d);
+  }
+  g.closePath();
+}
+
+/**
+ * Embroider the front of a robe.
+ * @param score { stars, name, low } for somebody with a wand, or null: a moon and stars
+ */
+function embroider(canvas, design, score) {
+  const [w, h] = LOOM;
+  const g = canvas.getContext('2d');
+  const thread = css(design.trim, 0.12);
+  g.fillStyle = css(design.robe);
+  g.fillRect(0, 0, w, h);
+  // Folds, and a weave that shows up close.
+  for (let i = 0; i < 9; i++) {
+    const x = (i + 0.5) * (w / 9);
+    const fold = g.createLinearGradient(x - w / 18, 0, x + w / 18, 0);
+    fold.addColorStop(0, 'rgba(0,0,0,0.16)');
+    fold.addColorStop(0.45, 'rgba(255,255,255,0.05)');
+    fold.addColorStop(1, 'rgba(0,0,0,0.16)');
+    g.fillStyle = fold;
+    g.fillRect(x - w / 18, 0, w / 9, h);
+  }
+  g.fillStyle = 'rgba(0,0,0,0.07)';
+  for (let y = 0; y < h; y += 6) g.fillRect(0, y, w, 2);
+  // Bands at the collar and the waist.
+  g.fillStyle = thread;
+  g.fillRect(0, 0, w, 20);
+  g.fillRect(0, h - 44, w, 44);
+  g.fillStyle = css(design.robe, -0.25);
+  for (let x = 22; x < w; x += 44) {
+    star(g, x, h - 22, 13);
+    g.fill();
+  }
+
+  g.lineJoin = 'round';
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  const stitched = (width, colour) => { // a sewn edge
+    g.setLineDash([13, 8]);
+    g.lineWidth = width;
+    g.strokeStyle = colour;
+    g.stroke();
+    g.setLineDash([]);
+  };
+  const cx = w / 2, cy = 272;
+  if (!score) {
+    g.fillStyle = thread;
+    g.beginPath();
+    g.arc(cx, cy, 105, 0.35 * Math.PI, 1.65 * Math.PI);
+    g.arc(cx + 62, cy, 105 * 0.82, 1.62 * Math.PI, 0.38 * Math.PI, true);
+    g.closePath();
+    g.fill();
+    for (const [x, y, r] of [[cx + 62, cy - 10, 40], [cx - 150, cy - 130, 22], [cx + 150, cy + 125, 22], [cx + 140, cy - 140, 16], [cx - 145, cy + 140, 16]]) {
+      star(g, x, y, r);
+      g.fill();
+    }
+    return;
+  }
+  const { stars, name, low } = score;
+  star(g, cx, cy, 226, 0.6);
+  g.fillStyle = css(design.robe, -0.35);
+  g.fill();
+  star(g, cx, cy, 212, 0.6);
+  g.fillStyle = thread;
+  g.fill();
+  star(g, cx, cy, 188, 0.6);
+  stitched(5, css(design.trim, -0.45));
+  const digits = String(stars);
+  g.fillStyle = css(design.robe, -0.45);
+  g.font = `800 ${[250, 190, 136][Math.min(2, digits.length - 1)]}px system-ui, sans-serif`;
+  g.fillText(digits, cx, cy + 16);
+  // The name, as large as it fits.
+  let size = 92;
+  do {
+    size -= 4;
+    g.font = `700 ${size}px Georgia, "Noto Serif", serif`;
+  } while (size > 40 && g.measureText(name).width > w - 70);
+  g.lineWidth = 9;
+  g.strokeStyle = css(design.robe, -0.45);
+  g.strokeText(name, cx, 534);
+  g.fillStyle = css(design.trim, 0.3);
+  g.fillText(name, cx, 534);
+  if (low) { // the wand wants charging
+    g.fillStyle = '#ff7a66';
+    g.font = '700 40px system-ui, sans-serif';
+    g.fillText('low battery', cx, 484);
+  }
 }
 
 /** Something that hides whatever is behind it but is not itself seen: here, the person. */
@@ -58,8 +174,24 @@ export class Outfit {
     this.width = 0; // across the shoulders, smoothed
     this.headWidth = 0;
     this.sway = v();
+    this.shine = 0;
+    this._score = null;
     this._hips = null;
     this.restyle(design);
+  }
+
+  /**
+   * Sew the score on.
+   * @param score { stars, name, low } or null for somebody without a wand
+   */
+  wear(score) {
+    const key = JSON.stringify(score);
+    if (key === this._worn) return;
+    if (score && this._score && score.stars > this._score.stars) this.shine = 1;
+    this._worn = key;
+    this._score = score;
+    embroider(this.cloth.image, this.design, score);
+    this.cloth.needsUpdate = true;
   }
 
   restyle(design) {
@@ -71,17 +203,30 @@ export class Outfit {
     const add = (o, to = this.parts) => { to.add(o); return o; };
 
     // Shoulders to hips. Heights run 0 (hips) to 1 (shoulders); 0.5 is half the coat's width.
-    this.coat = add(new THREE.Group());
+    const coat = new THREE.Group();
     const top = [[0.5, -0.04], [0.47, 0.22], [0.5, 0.6], [0.53, 0.86], [0.44, 1.0], [0.25, 1.1], [0.19, 1.16]];
-    this.coat.add(open(top, robe), edges(top, trim));
+    coat.add(open(top, robe, CHEST), edges(top.slice(0, 5), trim, CHEST - 0.04, 0.08));
     // Hips to ankles, hung from the hips so that it swings.
-    this.skirt = add(new THREE.Group());
+    const skirt = new THREE.Group();
     const low = [[0.86, -1], [0.83, -0.93], [0.7, -0.5], [0.58, -0.18], [0.49, 0.02]];
-    this.skirt.add(open(low, robe), edges(low, trim), open([[0.875, -1.005], [0.862, -0.95]], trim));
+    skirt.add(open(low, robe), edges(low, trim), open([[0.875, -1.005], [0.862, -0.95]], trim));
     // A cape over the shoulders; the witch's is longer.
     const long = design.kind === 'witch' ? 0.5 : 0.68;
     const over = [[0.74, long], [0.7, long + 0.12], [0.6, 0.93], [0.42, 1.06], [0.24, 1.14]];
-    this.coat.add(open(over, cape, 0.78), open([[0.752, long - 0.01], [0.742, long + 0.035]], trim, 0.78));
+    coat.add(open(over, cape, 0.9), open([[0.752, long - 0.01], [0.742, long + 0.035]], trim, 0.9));
+    this.coat = add(fuse(coat));
+    // The front, with the score.
+    const canvas = Object.assign(document.createElement('canvas'), { width: LOOM[0], height: LOOM[1] });
+    this.cloth = new THREE.CanvasTexture(canvas);
+    this.cloth.colorSpace = THREE.SRGBColorSpace;
+    this.cloth.anisotropy = 4;
+    this.front = new THREE.Mesh(front(top.slice(0, 5)), new THREE.MeshLambertMaterial({
+      map: this.cloth, emissiveMap: this.cloth, emissive: 0xffffff, emissiveIntensity: GLOW,
+    }));
+    this.coat.add(this.front);
+    const was = this._score ?? null;
+    this._worn = undefined;
+    this.wear(was);
     // Little stars sewn on.
     const stars = new THREE.InstancedMesh(new THREE.OctahedronGeometry(0.021), trim, 16);
     const m = new THREE.Matrix4();
@@ -92,29 +237,40 @@ export class Outfit {
       m.makeScale(1.5, 1, 1.5).setPosition(Math.sin(a) * r, y, Math.cos(a) * r);
       stars.setMatrixAt(i, m);
     }
-    this.skirt.add(stars);
-    this.clasp = add(new THREE.Mesh(new THREE.OctahedronGeometry(0.035), trim));
+    skirt.add(stars);
+    this.skirt = add(fuse(skirt));
 
     this.arms = {};
     for (const side of ['L', 'R']) {
-      const upper = add(new THREE.Group());
-      upper.add(new THREE.Mesh(new THREE.CylinderGeometry(0.088, 0.078, 1, 10), robe));
-      const ball = add(new THREE.Mesh(new THREE.SphereGeometry(0.094, 10, 7), robe));
-      const elbow = add(new THREE.Mesh(new THREE.SphereGeometry(0.079, 9, 6), robe));
-      const lower = add(new THREE.Group());
+      const piece = (geometry) => add(fuse(new THREE.Group().add(new THREE.Mesh(geometry, robe))));
+      const upper = piece(new THREE.CylinderGeometry(0.088, 0.078, 1, 10));
+      const ball = piece(new THREE.SphereGeometry(0.094, 10, 7));
+      const elbow = piece(new THREE.SphereGeometry(0.079, 9, 6));
+      const lower = new THREE.Group();
       lower.add(new THREE.Mesh(new THREE.CylinderGeometry(0.077, 0.135, 1, 12, 1, true), robe));
       const cuff = new THREE.Mesh(new THREE.CylinderGeometry(0.128, 0.139, 0.09, 12, 1, true), trim);
       cuff.position.y = -0.46;
       lower.add(cuff);
-      this.arms[side] = { upper, ball, elbow, lower };
+      // The person's own hand stays in view when it is in front of the robe.
+      const hand = add(ghost(new THREE.SphereGeometry(0.1, 9, 6)));
+      this.arms[side] = { upper, ball, elbow, lower: add(fuse(lower)), hand };
     }
 
-    this.head = add(new THREE.Group());
-    this.hat = add(hatFor(design), this.head);
-    this.beard = design.kind === 'wizard' ? add(beardFor(design), this.head) : null;
+    // Hat and beard, in widths of the head.
+    const head = new THREE.Group();
+    const hat = add(hatFor(design), head);
+    hat.position.set(0, 0.52, -0.02);
+    hat.rotation.x = -0.1;
+    hat.scale.setScalar(4.7);
+    if (design.kind === 'wizard') {
+      const beard = add(beardFor(design), head);
+      beard.position.set(0, -0.42, 0.52);
+      beard.scale.set(4.4, 3.4, 4.4);
+    }
+    this.head = add(fuse(head));
 
-    this.skull = add(ghost(new THREE.SphereGeometry(1, 16, 12)));
-    this.trunk = add(ghost(new THREE.CylinderGeometry(0.4, 0.38, 1, 14)));
+    this.skull = add(ghost(new THREE.SphereGeometry(1, 14, 10)));
+    this.stick = add(ghost(new THREE.CylinderGeometry(0.016, 0.016, 1, 6))); // the real wand, in front of the robe
 
     this.glow = add(new THREE.Sprite(new THREE.SpriteMaterial({
       map: glowMap(), color: design.trim, blending: THREE.AdditiveBlending, depthWrite: false, depthTest: false, transparent: true,
@@ -122,13 +278,8 @@ export class Outfit {
   }
 
   dispose() {
-    for (const part of [...this.parts.children]) {
-      part.removeFromParent();
-      part.traverse((o) => {
-        o.geometry?.dispose();
-        o.material?.dispose();
-      });
-    }
+    for (const part of [...this.parts.children]) discard(part);
+    this.cloth?.dispose();
   }
 
   leave() { this.gone ??= 0; }
@@ -138,7 +289,7 @@ export class Outfit {
   /**
    * @param dt seconds since the last frame
    * @param p where the person's joints are (people.js Person.at)
-   * @param side which hand holds the wand, 'L' or 'R'
+   * @param side which hand holds the wand, 'L' or 'R'; null for somebody without one
    * @param dir the way the wand points in the scene, or null when it has not said lately
    */
   update(dt, p, side, dir) {
@@ -170,12 +321,8 @@ export class Outfit {
     this.coat.position.copy(hips);
     this.coat.quaternion.setFromRotationMatrix(basis);
     this.coat.scale.set(wide, torso, wide * 0.7);
-    this.trunk.position.copy(hips).addScaledVector(up, torso * 0.5);
-    this.trunk.quaternion.copy(this.coat.quaternion);
-    this.trunk.scale.set(wide, torso, wide * 0.55);
-    this.clasp.position.copy(shoulders).addScaledVector(up, torso * 0.04).addScaledVector(front, wide * 0.3);
-    this.clasp.quaternion.copy(this.coat.quaternion);
-    this.clasp.scale.setScalar(grow * (this.width / 0.32));
+    if (this.shine > 0) this.shine = Math.max(0, this.shine - dt / 1.6); // a new star
+    this.front.material.emissiveIntensity = GLOW + 0.9 * this.shine * (0.6 + 0.4 * Math.sin(this.phase * 14));
 
     // The skirt hangs down, follows the legs a little, and trails behind a step.
     const ankles = mid(J.ankleL, J.ankleR);
@@ -203,6 +350,8 @@ export class Outfit {
       const a = at(J[`shoulder${s}`]), b = at(J[`elbow${s}`]);
       const h = v().fromArray(handAt(p, s));
       const wrist = b.clone().lerp(h, 0.84);
+      arm.hand.position.copy(h);
+      arm.hand.scale.setScalar(thick);
       arm.ball.position.copy(a);
       arm.elbow.position.copy(b);
       arm.ball.scale.setScalar(thick);
@@ -210,7 +359,7 @@ export class Outfit {
       this._bone(arm.upper, a, b, thick);
       this._bone(arm.lower, b, wrist, thick);
       const shown = seen(J[`elbow${s}`]) > 0.3;
-      for (const o of [arm.upper, arm.elbow, arm.lower]) o.visible = shown;
+      for (const o of [arm.upper, arm.elbow, arm.lower, arm.hand]) o.visible = shown;
     }
 
     // The head: a frame from the ears, eyes and mouth.
@@ -232,17 +381,13 @@ export class Outfit {
     if (this.age === dt) this.head.quaternion.copy(turn);
     else this.head.quaternion.slerp(turn, 1 - Math.exp(-dt * 16));
     this.head.position.copy(middle);
-    this.hat.position.set(0, hw * 0.52, -hw * 0.02);
-    this.hat.rotation.x = -0.1;
-    this.hat.scale.setScalar(4.7 * hw * grow);
-    if (this.beard) {
-      this.beard.position.set(0, -hw * 0.42, hw * 0.52);
-      this.beard.scale.setScalar(4.6 * hw * grow);
-    }
+    this.head.scale.setScalar(hw * grow);
     this.skull.position.copy(middle).addScaledVector(crown, hw * 0.12);
     this.skull.quaternion.copy(this.head.quaternion);
     this.skull.scale.set(hw * 0.55, hw * 0.78, hw * 0.6);
 
+    this.stick.visible = this.glow.visible = Boolean(side);
+    if (!side) return;
     // The wand's tip: the fist, and on from there the way the wand says it points.
     if (dir) this.dir.lerp(dir, 1 - Math.exp(-dt * 30)).normalize();
     else {
@@ -251,6 +396,7 @@ export class Outfit {
     }
     this.fist = v().fromArray(handAt(p, side));
     this.tip.copy(this.fist).addScaledVector(this.dir, this.reach).add(this.nudge);
+    this._bone(this.stick, this.fist, this.tip, 1);
     if (this.tipLit > 0) this.tipLit -= dt;
     const lit = this.tipLit > 0;
     this.glow.position.copy(this.tip);
@@ -270,7 +416,12 @@ export class Outfit {
   tipWorld(target = v()) { return target.copy(this.tip); }
   tipDirWorld(target = v()) { return target.copy(this.dir); }
 
-  /** Just above the hat, for the name tag. */
+  /** The middle of the robe's front, where the score is. */
+  crest(target = v()) {
+    return target.set(0, 0.5, 0.5).applyMatrix4(this.coat.matrixWorld);
+  }
+
+  /** Just above the hat, for the spells' names. */
   tagAnchor(target = v()) {
     return target.set(0, this.headWidth * 3.5, 0).applyQuaternion(this.head.quaternion).add(this.head.position);
   }

@@ -403,7 +403,7 @@ class Player {
   frame(dt) {
     const t = this.tracker;
     const holding = t.filter.ready && performance.now() - t.lastSampleAt < HOLD_POSE_MS;
-    this.avatar.update(dt, holding ? t.q : null);
+    if (!this.avatar.worn) this.avatar.update(dt, holding ? t.q : null);
     // The character faces the viewer and leans a little into where the wand points.
     this.avatar.yawHint = t.filter.ready ? eulerOf(t.q).yaw : 0;
     const { figure } = this;
@@ -422,6 +422,9 @@ class Player {
       stage.trailEnd(figure);
     }
 
+    // In costume, the name and the score are on the robe. The tag stays there
+    // unseen, so that tapping it still swaps witch and wizard.
+    this.tag.classList.toggle('sewn', figure !== this.avatar && !ritual.active);
     const p = this.labelAt();
     if (p) this.tag.style.transform = `translate(${p.x.toFixed(1)}px, ${p.y.toFixed(1)}px) translate(-50%, -100%)`;
     this.tag.classList.toggle('resting', !holding);
@@ -430,7 +433,8 @@ class Player {
 
   /** Where the name tag goes: over the caster's head, but always on the screen. */
   labelAt() {
-    const p = stage.project(this.figure.tagAnchor());
+    const { figure } = this;
+    const p = stage.project(this.tag.classList.contains('sewn') && !this.banners.size ? figure.crest() : figure.tagAnchor());
     if (!p || !stage.ar) return p;
     const w = window.innerWidth, h = window.innerHeight;
     return { x: Math.max(w * 0.09, Math.min(w * 0.91, p.x)), y: Math.max(h * 0.14, Math.min(h * 0.86, p.y)) };
@@ -908,7 +912,7 @@ function refreshTelemetry() {
   rows.push(`casting <span class="dim">${easeName} · tip ${alignment().tip} (${tipSource()}${ritual.last.at ? `, ${ritual.last.votes} held up` : ''}) · card</span> ${spellName(lessons.aim)}`);
   rows.push(`scene   ${players.size} wand${players.size === 1 ? '' : 's'} · ${fps} fps`);
   const eye = ar.report;
-  rows.push(`AR      ${eye.state}${eye.failure ? ` (${eye.failure})` : ''} · ${eye.people} in view · look ${eye.ms[eye.several ? 1 : 0]} ms every ${eye.every} · shown ${eye.delay} ms late`);
+  rows.push(`AR      ${eye.state}${eye.failure ? ` (${eye.failure})` : ''} · ${eye.people} in view · look ${eye.ms.join('/')} ms (following ${eye.following}) every ${eye.every} · shown ${eye.delay} ms late`);
   for (const w of eye.wands) {
     rows.push(`<span class="dim">        ${w.name} ${w.match ? `in hand ${w.match.person}${w.match.side}${w.match.sure ? '' : '?'}` : 'in nobody’s hand'}`
       + ` · ${w.likes.map(([k, v]) => `${k} ${v}`).join(' ')} · ${w.heading ? `heading by ${w.heading.by} ${w.heading.agree}` : 'heading not found yet'}</span>`);

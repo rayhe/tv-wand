@@ -57,7 +57,6 @@ html, body {
   padding: 1.5vh 4vh 1.7vh;
   border-radius: 999px;
   background: var(--panel);
-  backdrop-filter: blur(6px);
   text-align: center;
   white-space: nowrap;
   pointer-events: none;
@@ -107,6 +106,8 @@ body.empty #status-main { animation: glow 2.4s ease-in-out infinite; }
 .tag.low .tag-sub { color: #ff9c8a; }
 .tag.resting { opacity: 0.6; }
 .tag.gone { opacity: 0; }
+/* In AR mode it is embroidered on the robe (outfit.js). This is only there to be tapped. */
+.tag.sewn { opacity: 0 !important; transition: none; margin-top: 8vh; padding: 5vh 3vh; }
 
 /* A star for every spell from the card this wizard has got. */
 .tag-stars {
@@ -411,7 +412,10 @@ body.ar #title { opacity: 0; }
 body.ar .quiet { opacity: 0; }
 body.ar #lesson, body.ar #ritual { zoom: 0.68; left: 3vw; }
 body.ar.card-right #lesson, body.ar.card-right #ritual { left: auto; right: 3vw; }
-body.ar #vignette { opacity: 0.45; }
+body.ar #vignette { display: none; }
+/* Anything that is painted anew every frame is paid for in frames. */
+body.ar .lesson-art *, body.ar .banner * { filter: none; }
+body.ar .lesson-art .shape-start { animation: none; }
 body.ar #status { padding: 1vh 3vh 1.1vh; }
 body.ar #status-main { font-size: 3vh; }
 body.ar #status-sub { display: none; }

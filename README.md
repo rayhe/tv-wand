@@ -9,7 +9,7 @@ An Android TV app for **Harry Potter: Magic Caster Wands**. Leave it open and ev
 - **Made for children.** A big card shows one spell to try: its shape, a gold dot where to start, a spark running along the line to show the direction, and a few words ("Draw a mountain"). The caster's own drawing appears over the shape in their wizard's colour as they make it, and the wand tip leaves a line of light in the scene. Getting the spell on the card earns a star and a fanfare and turns the card to the next one, in an order that climbs from a swipe to shapes with two parts. A child who keeps waving without stopping still gets the card's spell the moment its shape appears. A near miss gets one hint ("Bigger!", "Start at the dot").
 - **Wands up!** Everybody points at the ceiling, then at the screen, and each name lights up as its wand gets there. The first step settles which end of the wand is the tip (the sensor axis pointing up is it; the wands vote, so one left dangling at somebody's side cannot turn the rest round), and the second makes where each wand points count as straight ahead. It runs by itself the first time a wand is picked up, until a circle has confirmed the tip once; after that it is the button in the corner, **Up** on a remote, or the words "wands ready".
 - **It talks, in seven voices.** Every instruction and hint is also spoken, because the youngest casters cannot read the screen: a teacher explains, a herald welcomes each wand and cheers a win, and every witch and wizard calls out their own spells in a voice of their own. There are chimes for a spell, a win and a near miss. It listens too: say a spell's name and the card turns to that spell and says how to draw it; "next spell" turns the card, and "wands up" or "wands ready" starts *Wands up!* (see [Voice](#voice)).
-- **AR mode.** With a camera, the screen turns into a magic mirror. When somebody with a wand steps into view, the circle gives way to the camera's picture, they are wearing their character's hat and robe (and beard), and their spells fly from the wand in their hand. The camera also sets the wand straight by itself. When nobody is there, the circle comes back. (See [AR mode](#ar-mode).)
+- **AR mode.** With a camera, the screen turns into a magic mirror. When somebody with a wand steps into view, the circle gives way to the camera's picture, and everybody in it is a witch or a wizard. Whoever holds a wand wears its character's hat and robe, with their stars and name on the front, and their spells fly from the wand in their hand; up to four people are dressed. The camera also sets the wand straight by itself. When nobody is there, the circle comes back. (See [AR mode](#ar-mode).)
 - **Always on.** Used as a display rather than an app somebody opens (a Portal, a tablet on a stand), it starts itself after a reboot, can be screen-pinned, recovers by itself if the page's renderer or the graphics context is lost, and quietly reloads itself now and then while the circle is empty.
 
 **Remote:** **Up** starts *Wands up!*. **OK** re-centres every wand (point them at the screen first, since there's no compass). You rarely need it: heading drift is corrected automatically whenever a wand rests. **Left** and **Right** turn the practice card to the previous or next spell. **Menu** summons or dismisses three demo wizards, for trying it without wands. On a touchscreen: the **Wands up!** button, the **AR mode** badge, tap a name tag to swap witch and wizard, tap anywhere else to re-centre, and tap the version label to show a live telemetry panel.
@@ -154,6 +154,13 @@ a few seconds after the last of them has left. The badge at the bottom right say
 off or on, which is remembered. Wands whose holders cannot be seen keep their avatars, small, in the
 corner. If someone stands behind the spell card, the card moves to the other side.
 
+Everybody in view gets a costume, up to four people. One who holds a wand wears its character's, with
+their score on the chest: a star with the number in it, and the first name under it. It is part of the
+cloth, so it moves with them, and the floating name tag stays away. It also says when the wand's
+battery is low. Tapping the robe swaps witch and wizard, as tapping the name tag does in the circle.
+The others wear a spare costume with a moon on it, wizard and witch by turns, never in a colour
+somebody else has on.
+
 **What the camera is used for.** The picture is looked at on the device, frame by frame, to find
 where people are, and drawn on the screen. It is not recorded, and nothing leaves the device: the app
 answers every web request the page makes and refuses any that is not for its own files. The camera is
@@ -164,21 +171,29 @@ gold ring ("Tap to allow the camera"), and tapping it puts the question again, w
 **How it works** (all in `www/`):
 
 - *Finding people* (`ar-worker.js`). MediaPipe's pose tracker finds 33 joints per person, in a worker.
-  On a Portal+ a look takes about 85 ms for one person and 150 for two, so there are two trackers: a
-  quick one for one person, and one for several that takes a look every two seconds and takes over
-  while it sees more than one.
+  The more people it can follow, the longer a look takes: on a Portal+, with the game running, about
+  100 ms for one person, 180 for two and 310 for four. So there are three trackers, and the
+  smallest that will do is in charge. When it has as many people as it can follow, the next one up
+  takes a look every two and a half seconds and takes over if it sees more. Each is loaded when the
+  one before it is at work.
 - *Staying on the person* (`people.js`, `ar.js`). A look takes longer than a frame lasts, so the
   picture is shown a fraction of a second late and the costume is drawn for the moment that frame was
   taken. It does not trail behind.
 - *Whose wand is whose* (`pairing.js`). A wand says how it turns and the camera sees how each hand
   moves; the wand is in the hand that does the same thing at the same time. A second or two of waving
-  settles it. A wand whose movement matches nobody in view is left without an owner.
+  settles it. A wand whose movement matches nobody in view is left without an owner, and so is one
+  that several people match because they are all waving in step.
 - *Setting the wand straight* (`calibrate.js`). A wand knows up from down but not which way it faces.
   The forearm holding it gives that to within some ten degrees. While AR mode is on, each wand's tip
   is lit in its character's colour, and when the camera can follow that light the fit gets finer. If
   the wands turn out to have their ends swapped, that is put right too, as *Wands up!* would.
-- *The costume* (`outfit.js`). Hat, open robe, cape, sleeves and beard in the colours of the avatar
-  the wand has in the circle, drawn over the person's own clothes.
+- *The costume* (`outfit.js`). Hat, robe, cape, sleeves and beard in the colours of the avatar the
+  wand has in the circle, drawn over the person's own clothes. The front of the robe is a texture the
+  score is drawn on, and it is drawn again only when the score changes.
+- *Keeping up* (`fuse.js`, `stage.js`). What costs time on a Portal is the number of things drawn, not
+  their size, so parts that never move against each other are baked into one mesh. The circle takes
+  about 40 draw calls with one player (180 before), the mirror about 15 per person. The mirror is
+  drawn 1280 pixels wide, as wide as the camera's picture.
 
 The tracker is too big for this repository. Fetch it once, and the next build has AR mode; without it
 the app builds as before and shows no badge:
@@ -378,12 +393,12 @@ Android WebView has no Web Bluetooth, so the app splits in two:
 | Relay | `relay/wand_relay.py`, `www/relay.js` | For devices that cannot reach a wand themselves: the relay host keeps the BLE link and the page speaks the same event JSON over a WebSocket, so nothing above the transport changes. |
 | Always on | `BootReceiver.java`, `relay/portal_live.py` | Starts the app after a reboot; from a computer on USB, keeps the app in front and pinned (and, with `--relay`, the relay running and its port forwarded). |
 | Casting | `www/caster.js`, `www/spellmatch.js` | Cuts a wand's motion into drawings (it starts when the tip moves and ends when it stops), flattens each onto the plane the caster drew it on, and matches it against the 64 spell shapes: resampled, scaled, turned within a limit, compared by dynamic time warping. Also checks a wand that is still moving for the card's spell. |
-| AR mode | `www/ar.js`, `www/ar-worker.js`, `www/people.js`, `www/pairing.js`, `www/calibrate.js`, `www/outfit.js` | The camera's picture, finding people in it, whose hand each wand is in, lining wands up with the arms that hold them, and the costume. |
+| AR mode | `www/ar.js`, `www/ar-worker.js`, `www/people.js`, `www/pairing.js`, `www/calibrate.js`, `www/outfit.js` | The camera's picture, finding people in it, whose hand each wand is in, lining wands up with the arms that hold them, and the costumes with the score on them. |
 | Practice card | `www/lessons.js`, `www/spell-shapes.js` | The spell to try, the lesson order, the caster's ink over the shape, and the hints. |
 | Voice | `www/voice.js`, `www/voices/`, `www/sounds.js`, `Voice.java`, `tools/make_voices.py` | The cast's recorded lines, played one remark at a time; the device's text-to-speech for anything unrecorded; matching heard words to spells; synthesised chimes. |
 | Listening | `Ears.java`, `EarsService.java`, `src/speech/…/Listener.java`, `tools/` | A keyword model on the device, in a process of its own, that reports the spell or command it hears. `src/nospeech` holds the stand-in for a build without the speech library. |
 | Motion | `www/tracker.js`, `www/orientation.js`, `www/ritual.js` | Per-wand fusion with web-wand's Mahony filter, the sensor alignment (measured, and checked by *Wands up!*), each gyro's resting offset, and re-centring. |
-| Scene | `www/stage.js`, `www/avatar.js`, `www/app.js` | three.js stone circle, avatars, IK, particle spells, HUD. |
+| Scene | `www/stage.js`, `www/avatar.js`, `www/fuse.js`, `www/app.js` | three.js stone circle, avatars, IK, particle spells, HUD; `fuse.js` bakes still parts into one mesh. |
 
 `wand.js` and `spell-shapes.js` are copied from web-wand (commit `8710e12`); `orientation.js` and `demo.js` started there and have since changed. three.js r160 is vendored, so the app runs offline.
 
