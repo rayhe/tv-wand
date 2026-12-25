@@ -19,6 +19,7 @@ import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
+import android.webkit.PermissionRequest;
 import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
@@ -31,9 +32,11 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -57,8 +60,14 @@ import java.util.List;
  *   --ez telemetry true     open the telemetry panel (not remembered)
  */
 public final class MainActivity extends Activity implements WandManager.Listener {
-    /** Served from assets/www. A real https origin keeps ES modules and localStorage working. */
-    private static final String ORIGIN_HOST = "appassets.androidplatform.net";
+    /**
+     * Served from assets/www; nothing listens at this address. A name under
+     * "localhost" is one Chromium trusts without https, and only a trusted page
+     * may use the camera.
+     */
+    private static final String ORIGIN_HOST = "wandcircle.localhost";
+    /** Where the page lived up to 0.6. It is loaded once more, to bring its settings along. */
+    private static final String OLD_HOST = "appassets.androidplatform.net";
     /**
      * http, not https: Chromium blocks ws:// from an https page as mixed content
      * even with setMixedContentMode, which would break the wand relay.
@@ -68,6 +77,7 @@ public final class MainActivity extends Activity implements WandManager.Listener
     private static final int REQ_ENABLE_BT = 2;
     private static final int REQ_RETURN = 3;
     private static final int REQ_MICROPHONE = 4;
+    private static final int REQ_CAMERA = 5;
     private static final long FLUSH_MS = 16;
     private static final String TAG = "WandCircle";
     static final String PREFS = "wandcircle";
@@ -82,6 +92,11 @@ public final class MainActivity extends Activity implements WandManager.Listener
     private boolean microphoneOn; // the listener has been started and not stopped
     private boolean earsDown; // the listener died in this launch, or keeps dying in this version
     private JSONObject listening; // the listener's last report, for a page that loads later
+    private PermissionRequest cameraWanted; // the page's request, while the viewer is being asked
+    private boolean cameraAsked;
+    private boolean onScreen;
+    private boolean moving; // the old address's settings are being fetched
+    private int pageDeaths;
     private boolean pageReady;
     private boolean permitted;
     private String relay; // ws://host:port when wands come from a relay host
@@ -144,8 +159,23 @@ public final class MainActivity extends Activity implements WandManager.Listener
         applyWandExtras(getIntent());
         if (live) showOverLockScreen();
         buildWebView();
-        web.loadUrl(startUrl());
+        moveIn();
         requestBluetoothPermissions();
+    }
+
+    /** Load the page; the first time in this version, by way of its old address (see move.html). */
+    private void moveIn() {
+        if (getSharedPreferences(PREFS, MODE_PRIVATE).contains("carried")) {
+            web.loadUrl(startUrl());
+            return;
+        }
+        moving = true;
+        web.loadUrl("http://" + OLD_HOST + "/move.html");
+        web.postDelayed(() -> {
+            if (!moving) return;
+            moving = false;
+            web.loadUrl(startUrl());
+        }, 4000);
     }
 
     /** Also called again if the WebView's renderer dies, to start over with a fresh one. */
@@ -168,6 +198,16 @@ public final class MainActivity extends Activity implements WandManager.Listener
             public boolean onConsoleMessage(android.webkit.ConsoleMessage m) {
                 Log.i("WandConsole", m.message() + " @" + m.sourceId() + ":" + m.lineNumber());
                 return true;
+            }
+
+            @Override
+            public void onPermissionRequest(PermissionRequest request) {
+                runOnUiThread(() -> cameraFor(request));
+            }
+
+            @Override
+            public void onPermissionRequestCanceled(PermissionRequest request) {
+                if (request == cameraWanted) cameraWanted = null;
             }
         });
         web.addJavascriptInterface(new Bridge(), "TvWandNative");
@@ -200,6 +240,10 @@ public final class MainActivity extends Activity implements WandManager.Listener
         }
         if (showTelemetry) {
             url.append(sep).append("telemetry=1");
+            sep = '&';
+        }
+        if (pageDeaths > 1) { // whatever keeps killing it, the camera is the heaviest thing it does
+            url.append(sep).append("noar=1");
             sep = '&';
         }
         if (extraQuery != null && !extraQuery.isEmpty()) url.append(sep).append(extraQuery);
@@ -262,6 +306,36 @@ public final class MainActivity extends Activity implements WandManager.Listener
         } else {
             reportListening("denied", "Not allowed to use the microphone");
         }
+    }
+
+    // ---------- The camera, for AR mode ----------
+
+    /**
+     * The page wants the camera. It gets that and nothing else, only at its own
+     * address, and only once the viewer has allowed it. What it sees stays in the
+     * page: AssetClient lets nothing out.
+     */
+    private void cameraFor(PermissionRequest request) {
+        String[] camera = {PermissionRequest.RESOURCE_VIDEO_CAPTURE};
+        if (!ORIGIN_HOST.equals(request.getOrigin().getHost())
+                || !Arrays.equals(camera, request.getResources())) {
+            request.deny();
+        } else if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            request.grant(camera);
+        } else if (!cameraAsked) {
+            cameraAsked = true; // once per launch, unless the page's badge is tapped
+            cameraWanted = request;
+            requestPermissions(new String[] {Manifest.permission.CAMERA}, REQ_CAMERA);
+        } else {
+            request.deny();
+        }
+    }
+
+    /** Whether anybody can see the page: the camera is off when nobody can. */
+    private void reportScreen() {
+        JSONObject ev = event("screen");
+        put(ev, "on", onScreen);
+        post(ev);
     }
 
     private void reportListening(String code, String text) {
@@ -404,6 +478,12 @@ public final class MainActivity extends Activity implements WandManager.Listener
             startListening(false);
             return;
         }
+        if (requestCode == REQ_CAMERA) {
+            PermissionRequest request = cameraWanted;
+            cameraWanted = null;
+            if (request != null) cameraFor(request); // granted, or denied: it has been asked
+            return;
+        }
         if (requestCode != REQ_PERMISSIONS) return;
         boolean ok = results.length > 0;
         for (int r : results) ok &= r == PackageManager.PERMISSION_GRANTED;
@@ -444,12 +524,16 @@ public final class MainActivity extends Activity implements WandManager.Listener
         cancelReturn();
         if (relay == null && permitted && pageReady) wands.start();
         if (pageReady) startListening(false);
+        onScreen = true;
+        if (pageReady) reportScreen();
         pinIfAsked();
     }
 
     @Override
     protected void onStop() {
         super.onStop();
+        onScreen = false;
+        if (pageReady) reportScreen();
         // Let the wands go when the app is backgrounded, so a phone app can have
         // them. An always-on display keeps them: it is coming back.
         if (!live) wands.stop();
@@ -589,6 +673,7 @@ public final class MainActivity extends Activity implements WandManager.Listener
                 pageReady = true;
                 wands.replay(); // wands already connected before a page reload
                 if (listening != null) post(listening);
+                if (!onScreen) reportScreen();
                 flush();
                 maybeStart();
                 startListening(true);
@@ -603,6 +688,29 @@ public final class MainActivity extends Activity implements WandManager.Listener
                 microphoneAsked = false;
                 startListening(true);
             });
+        }
+
+        /** The page's AR badge was tapped after the camera was refused: ask again. */
+        @JavascriptInterface
+        public void look() {
+            runOnUiThread(() -> cameraAsked = false);
+        }
+
+        /** From move.html: the settings kept at the page's old address, as JSON. */
+        @JavascriptInterface
+        public void carry(String settings) {
+            runOnUiThread(() -> {
+                if (!moving) return;
+                moving = false;
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("carried", settings).apply();
+                web.loadUrl(startUrl());
+            });
+        }
+
+        /** Those settings again, for the page at its new address. */
+        @JavascriptInterface
+        public String carried() {
+            return getSharedPreferences(PREFS, MODE_PRIVATE).getString("carried", "{}");
         }
 
         /** The page is about to make speech-like sound of its own for this long. */
@@ -640,14 +748,22 @@ public final class MainActivity extends Activity implements WandManager.Listener
         }
     }
 
-    // ---------- assets/www served over a fake https origin ----------
+    // ---------- assets/www served at an address of its own ----------
 
     private final class AssetClient extends WebViewClient {
         @Override
         public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
             Uri url = request.getUrl();
-            if (!ORIGIN_HOST.equals(url.getHost())) return null;
+            String host = url.getHost();
+            if (host == null) return null; // blob: and data:, made by the page itself
             String path = url.getPath();
+            if (!ORIGIN_HOST.equals(host) && !(OLD_HOST.equals(host) && "/move.html".equals(path))) {
+                // Everything the page needs is in the app. Now that it can see, it reaches nothing else.
+                // (A relay, where one is used, is a WebSocket and does not come through here.)
+                Log.i(TAG, "blocked a request to " + host);
+                return new WebResourceResponse("text/plain", "utf-8", 403, "Blocked",
+                        Collections.emptyMap(), new ByteArrayInputStream(new byte[0]));
+            }
             if (path == null || path.equals("/")) path = "/index.html";
             String mime = mimeOf(path);
             try {
@@ -657,7 +773,7 @@ public final class MainActivity extends Activity implements WandManager.Listener
                 return r;
             } catch (IOException e) {
                 return new WebResourceResponse(mime, "utf-8", 404, "Not Found",
-                        Collections.emptyMap(), null);
+                        Collections.emptyMap(), new ByteArrayInputStream(new byte[0]));
             }
         }
 
@@ -687,6 +803,9 @@ public final class MainActivity extends Activity implements WandManager.Listener
         public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
             Log.i(TAG, "renderer gone (crashed=" + detail.didCrash() + "), rebuilding the page");
             if (view == web) {
+                pageDeaths++;
+                moving = false;
+                cameraWanted = null;
                 view.destroy();
                 buildWebView();
                 web.loadUrl(startUrl());
@@ -702,6 +821,7 @@ public final class MainActivity extends Activity implements WandManager.Listener
             case "html": return "text/html";
             case "js":
             case "mjs": return "text/javascript";
+            case "wasm": return "application/wasm";
             case "css": return "text/css";
             case "json": return "application/json";
             case "png": return "image/png";

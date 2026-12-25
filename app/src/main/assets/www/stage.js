@@ -9,6 +9,7 @@ const SPACING = 1.75; // metres between neighbours, at the front of the arc
 const ARC_RADIUS = 3.6; // how far back the arc curves at small head counts
 const MAX_ARC = 1.8; // radians of arc before the radius grows instead (~103°)
 const CAMERA_FOV = 36;
+const FOG = 0.026;
 
 // ---------- Particles: one shared additive point cloud ----------
 
@@ -112,6 +113,14 @@ class Particles {
     }
     this.live = live;
   }
+
+  /** Put them all out. */
+  clear() {
+    this.life.fill(0);
+    this.size.fill(0);
+    this.col.fill(0);
+    this.live = 1; // so that the next update tells the graphics card
+  }
 }
 
 // ---------- Spell looks ----------
@@ -163,12 +172,14 @@ export class Stage {
     this.renderer.toneMappingExposure = 1.15;
 
     this.scene = new THREE.Scene();
-    this.scene.fog = new THREE.FogExp2(0x0d0a1f, 0.026);
+    this.scene.fog = new THREE.FogExp2(0x0d0a1f, FOG);
     this.camera = new THREE.PerspectiveCamera(CAMERA_FOV, 16 / 9, 0.1, 300);
     this.camPos = new THREE.Vector3(0, 1.7, 6.5);
     this.camera.position.copy(this.camPos);
     this.lookAt = new THREE.Vector3(0, 1.2, 0);
 
+    this.fov = CAMERA_FOV;
+    this.ar = false; // the camera's picture instead of the circle (ar.js)
     this.avatars = [];
     this.frameHooks = [];
     this.transients = []; // { update(dt) -> keep? }
@@ -224,7 +235,8 @@ export class Stage {
   // ---------- World ----------
 
   _buildWorld() {
-    const s = this.scene;
+    const s = this.world = new THREE.Group(); // everything but the people and their spells
+    this.scene.add(s);
 
     // Sky dome: a vertical gradient, a glow around the moon, and northern
     // lights hanging over the stones.
@@ -321,16 +333,17 @@ export class Stage {
     s.add(disc2);
 
     // Light.
-    s.add(new THREE.HemisphereLight(0x9db0ff, 0x150c26, 1.1));
+    this.skylight = new THREE.HemisphereLight(0x9db0ff, 0x150c26, 1.1);
+    this.scene.add(this.skylight);
     const moon = new THREE.DirectionalLight(0xcdd8ff, 1.7);
     moon.position.set(-5, 9, 8);
-    s.add(moon);
+    this.scene.add(moon);
     const rim = new THREE.DirectionalLight(0xa070ff, 1.4);
     rim.position.set(4, 5, -8);
-    s.add(rim);
+    this.scene.add(rim);
     const warm = new THREE.PointLight(0xffb070, 6, 9, 1.6);
     warm.position.set(0, 0.5, 2.6);
-    s.add(warm);
+    this.scene.add(warm);
     this.warmLight = warm;
 
     // Ground and the raised stone stage.
@@ -471,13 +484,56 @@ export class Stage {
     return { x: radius * sinA, z: radius * (Math.sqrt(1 - sinA * sinA) - 1) };
   }
 
+  /**
+   * AR mode: the circle is put away and the scene becomes a pane in front of
+   * the camera's picture. The eye is at the origin, looking level along -z.
+   */
+  setAr(on) {
+    if (on === this.ar) return;
+    this.ar = on;
+    this.world.visible = !on;
+    this.scene.fog.density = on ? 0 : FOG;
+    this.skylight.intensity = on ? 2.3 : 1.1;
+    this.skylight.color.set(on ? 0xffffff : 0x9db0ff);
+    this.skylight.groundColor.set(on ? 0x6a6076 : 0x150c26);
+    this.particles.clear();
+    this.emitters.length = 0;
+    for (const a of this.avatars) a.trailFrom = null;
+    if (on) {
+      this.camera.position.set(0, 0, 0);
+      this.camera.quaternion.identity();
+      this.shift = 0;
+    } else {
+      this.camera.position.copy(this.camPos);
+    }
+    this._applyShift();
+    this._layout(1);
+  }
+
+  /** In AR mode, wands whose people cannot be seen keep a small avatar in the corner. */
+  _layoutAr(dt) {
+    const away = 14;
+    const half = away * Math.tan(THREE.MathUtils.degToRad(CAMERA_FOV) / 2);
+    let i = 0;
+    for (const a of this.avatars) {
+      a.root.visible = !a.worn;
+      if (a.worn || a.leaving !== null) continue;
+      a.root.position.set(half * this.camera.aspect - 1.6 - i * 2.4, -half + 1.7, -away);
+      a.root.rotation.y += (-0.35 - a.root.rotation.y) * (1 - Math.exp(-dt * 3.5));
+      i++;
+    }
+  }
+
   _layout(dt) {
+    if (this.ar) return this._layoutAr(dt);
+    for (const a of this.avatars) a.root.visible = true;
     const live = this.avatars.filter((a) => a.leaving === null);
     const n = live.length;
     const k = 1 - Math.exp(-dt * 2.5);
     live.forEach((a, i) => {
       const { x, z } = this._slot(i, n);
       a.root.position.x += (x - a.root.position.x) * k;
+      a.root.position.y = 0;
       a.root.position.z += (z - a.root.position.z) * k;
       // Turn to face the viewer. Where the avatar stands in the arc doesn't
       // matter, so any number of characters read as a group looking out; the
@@ -543,7 +599,27 @@ export class Stage {
       }
     }
 
-    // Ambient motion.
+    if (!this.ar) this._ambient(dt, t);
+
+    for (let i = this.emitters.length - 1; i >= 0; i--) {
+      const e = this.emitters[i];
+      e.t += dt;
+      e.acc += e.rate * dt;
+      while (e.acc >= 1) {
+        e.acc -= 1;
+        e.fn(e.t / e.dur);
+      }
+      if (e.t >= e.dur) this.emitters.splice(i, 1);
+    }
+    for (let i = this.transients.length - 1; i >= 0; i--) {
+      if (!this.transients[i](dt)) this.transients.splice(i, 1);
+    }
+    this.particles.update(dt);
+    this.renderer.render(this.scene, this.camera);
+  }
+
+  /** The circle's own life: runes, stars, wisps, mist, fires and shooting stars. */
+  _ambient(dt, t) {
     this.runes.rotation.y += dt * 0.04;
     this.runeMat.opacity = 0.42 + 0.14 * Math.sin(t * 1.3);
     this.starGroups.forEach((m, i) => { m.opacity = 0.65 + 0.35 * Math.sin(t * (0.9 + i * 0.4) + i * 2); });
@@ -579,22 +655,6 @@ export class Stage {
       this.nextMeteorAt = t + rand(7, 18);
       this._meteor();
     }
-
-    for (let i = this.emitters.length - 1; i >= 0; i--) {
-      const e = this.emitters[i];
-      e.t += dt;
-      e.acc += e.rate * dt;
-      while (e.acc >= 1) {
-        e.acc -= 1;
-        e.fn(e.t / e.dur);
-      }
-      if (e.t >= e.dur) this.emitters.splice(i, 1);
-    }
-    for (let i = this.transients.length - 1; i >= 0; i--) {
-      if (!this.transients[i](dt)) this.transients.splice(i, 1);
-    }
-    this.particles.update(dt);
-    this.renderer.render(this.scene, this.camera);
   }
 
   // ---------- Effects ----------
@@ -629,11 +689,11 @@ export class Stage {
     this._over(0.9, 220, () => {
       const ang = rand(0, Math.PI * 2);
       const r = rand(0.3, 0.75);
-      const p = new THREE.Vector3(base.x + Math.cos(ang) * r, rand(0, 0.3), base.z + Math.sin(ang) * r);
+      const p = new THREE.Vector3(base.x + Math.cos(ang) * r, base.y + rand(0, 0.3), base.z + Math.sin(ang) * r);
       const v = new THREE.Vector3(-Math.sin(ang) * 1.2, rand(1.2, 3), Math.cos(ang) * 1.2);
       this.particles.emit(p, v, c, rand(0.05, 0.1), rand(0.8, 1.5), 0.5, 0.4);
     });
-    this._flash(base.clone().setY(1.2), avatar.design.trim, 3.5, 0.8);
+    this._flash(base.clone().setY(base.y + 1.2), avatar.design.trim, 3.5, 0.8);
   }
 
   leaveFx(avatar) {
@@ -669,7 +729,7 @@ export class Stage {
       new THREE.MeshBasicMaterial({ color: hex, transparent: true, opacity: 0.8, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }),
     );
     ring.rotation.x = -Math.PI / 2;
-    ring.position.set(center.x, 0.02, center.z);
+    ring.position.set(center.x, center.y + 0.02, center.z);
     this.scene.add(ring);
     let t = 0;
     this.transients.push((dt) => {
@@ -721,12 +781,12 @@ export class Stage {
     const golds = ['#ffd75e', '#fff2b0', '#ffb347', '#ffffff'].map(srgb);
     avatar.levitate = Math.max(avatar.levitate, 1.3);
     this._ring(base, 0xffd75e, 3.4, 1.1);
-    this._flash(base.clone().setY(1.4), 0xffe08a, 5, 0.7);
+    this._flash(base.clone().setY(base.y + 1.4), 0xffe08a, 5, 0.7);
     this._over(1.2, 260, () => {
       const ang = rand(0, Math.PI * 2);
       const r = rand(0.5, 0.9);
       this.particles.emit(
-        new THREE.Vector3(base.x + Math.cos(ang) * r, 0.05, base.z + Math.sin(ang) * r),
+        new THREE.Vector3(base.x + Math.cos(ang) * r, base.y + 0.05, base.z + Math.sin(ang) * r),
         new THREE.Vector3(Math.cos(ang) * rand(0.2, 1.1), rand(3.2, 5.6), Math.sin(ang) * rand(0.2, 1.1)),
         golds[(Math.random() * 4) | 0], rand(0.07, 0.15), rand(1.1, 2), -4.5, 0.6,
       );
@@ -776,7 +836,7 @@ export class Stage {
         });
         break;
       case 'shield': {
-        const center = avatar.root.position.clone().setY(1.1);
+        const center = avatar.root.position.clone().setY(avatar.root.position.y + 1.1);
         const bubble = new THREE.Mesh(
           new THREE.IcosahedronGeometry(1, 3),
           new THREE.MeshBasicMaterial({ color: look.color, transparent: true, opacity: 0.35, blending: THREE.AdditiveBlending, depthWrite: false, wireframe: true }),
@@ -820,7 +880,7 @@ export class Stage {
         this._over(1.8, 160, () => {
           const ang = rand(0, Math.PI * 2);
           const r = rand(0.2, 1.1);
-          P.emit(new THREE.Vector3(base.x + Math.cos(ang) * r, rand(0, 0.4), base.z + Math.sin(ang) * r),
+          P.emit(new THREE.Vector3(base.x + Math.cos(ang) * r, base.y + rand(0, 0.4), base.z + Math.sin(ang) * r),
             new THREE.Vector3(0, rand(0.4, 1.2), 0), color, rand(0.05, 0.1), rand(1.6, 2.6), 0.4, 0.8);
         });
         break;

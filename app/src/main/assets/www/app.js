@@ -10,6 +10,7 @@ import { NativeWand, bridge, hexToBytes, nativeTransport, nullTransport } from '
 import { startRelay } from './relay.js';
 import { MotionTracker, alignment, bodyToRaw, recall, remember, tipSource } from './tracker.js';
 import { startRitual } from './ritual.js';
+import { startAr } from './ar.js';
 import { eulerOf } from './orientation.js';
 import { Macro, LED, BUTTON_SENSITIVITY } from './wand.js';
 import { castFromPolylines, startDemo } from './demo.js';
@@ -45,6 +46,7 @@ const ease = EASE[easeName];
 const defaultKind = params.get('kind') === 'wizard' ? 'wizard' : params.get('kind') === 'mixed' ? null : 'witch';
 let lastProgressAt = performance.now(); // when a spell was last cast or the card last turned
 let ritual = null; // "Wands up!" (ritual.js), made below
+let ar = null; // AR mode (ar.js), made below
 const lessons = startLessons($('#lesson'), { onLesson: introduce });
 // The circle only talks when somebody real is holding a wand.
 voiceWhen(() => [...players.values()].some((p) => !p.demo));
@@ -205,10 +207,13 @@ class Player {
     this.tag.addEventListener('click', () => this.swapKind());
     $('#tags').append(this.tag);
 
-    this.tracker.onSample = (t, q, speed, yawOffset) => this.catcher.sample(t, q, speed, yawOffset);
+    this.tracker.onSample = (t, q, speed, yawOffset) => {
+      this.catcher.sample(t, q, speed, yawOffset);
+      if (!this.pretend) ar?.sample(this, t, q, speed);
+    };
     this.catcher.onStart = () => {
       this.ink = [];
-      this.avatar.casting = true;
+      this.setCasting(true);
       this.tag.classList.add('casting');
     };
     this.catcher.onMove = (point) => {
@@ -241,6 +246,16 @@ class Player {
       say(introLine(lessons.lesson));
       lastProgressAt = performance.now();
     }
+  }
+
+  /** Whoever is casting on screen: the person in costume in AR mode, else the avatar. */
+  get figure() {
+    return ar?.figure(this) ?? this.avatar;
+  }
+
+  setCasting(on) {
+    this.avatar.casting = on;
+    this.figure.casting = on;
   }
 
   async greet() {
@@ -290,7 +305,7 @@ class Player {
     this.tag.style.setProperty('--trim', this.colour);
     this.tag.querySelector('.tag-name').textContent = this.design.name;
     this.avatar.restyle(this.design);
-    stage.joinFx(this.avatar);
+    stage.joinFx(this.figure);
     chime('page');
     say([['herald', `Hello, ${this.design.name.split(' ')[0]}!`]], { now: true });
   }
@@ -319,7 +334,7 @@ class Player {
 
   /** The wand stopped: what was that? */
   onDrawing(drawing) {
-    this.avatar.casting = false;
+    this.setCasting(false);
     this.tag.classList.remove('casting');
     const followThrough = performance.now() - this.lastCast.at < AFTER_CAST_MS;
     if (!drawing || ritual.active) {
@@ -365,7 +380,7 @@ class Player {
     lastProgressAt = now;
     this.spells++;
     this.lastSpell = name;
-    stage.spell(this.avatar, name);
+    stage.spell(this.figure, name);
     showBanner(this, name);
     if (!this.demo) this.wand.runMacro((EFFECTS[name.toLowerCase()] || DEFAULT_EFFECT)()).catch(() => {});
     if (aimed && key === lessons.aim) {
@@ -373,7 +388,7 @@ class Player {
         this.wonRound = lessons.round;
         this.stars++;
         this.renderTag();
-        stage.celebrate(this.avatar);
+        stage.celebrate(this.figure);
       }
       lessons.won(this.design.name.split(' ')[0]);
       chime('win');
@@ -391,8 +406,9 @@ class Player {
     this.avatar.update(dt, holding ? t.q : null);
     // The character faces the viewer and leans a little into where the wand points.
     this.avatar.yawHint = t.filter.ready ? eulerOf(t.q).yaw : 0;
+    const { figure } = this;
     if (this.catcher.drawing) {
-      stage.trail(this.avatar);
+      stage.trail(figure);
       if (this.inkDirty) {
         this.inkDirty = false;
         lessons.ink(this, this.colour, thin(this.ink));
@@ -403,19 +419,28 @@ class Player {
         this.peek();
       }
     } else {
-      stage.trailEnd(this.avatar);
+      stage.trailEnd(figure);
     }
 
-    const p = stage.project(this.avatar.tagAnchor());
+    const p = this.labelAt();
     if (p) this.tag.style.transform = `translate(${p.x.toFixed(1)}px, ${p.y.toFixed(1)}px) translate(-50%, -100%)`;
     this.tag.classList.toggle('resting', !holding);
     this.placeBanners();
   }
 
+  /** Where the name tag goes: over the caster's head, but always on the screen. */
+  labelAt() {
+    const p = stage.project(this.figure.tagAnchor());
+    if (!p || !stage.ar) return p;
+    const w = window.innerWidth, h = window.innerHeight;
+    return { x: Math.max(w * 0.09, Math.min(w * 0.91, p.x)), y: Math.max(h * 0.14, Math.min(h * 0.86, p.y)) };
+  }
+
   /** Spell names follow their caster across the screen. */
   placeBanners() {
+    this.tag.classList.toggle('quiet', stage.ar && this.banners.size > 0); // no room for both over a real head
     if (!this.banners.size) return;
-    const p = stage.project(this.avatar.tagAnchor());
+    const p = this.labelAt();
     if (!p) return;
     for (const el of this.banners) {
       el.style.left = `${p.x.toFixed(1)}px`;
@@ -499,7 +524,7 @@ function renderStatus() {
 function frameScene() {
   const n = players.size;
   const card = n > 0 && n <= 8 && telemetry.hidden;
-  stage.setShift(card ? 0.14 : 0);
+  stage.setShift(card && !stage.ar ? 0.14 : 0);
 }
 
 // ---------- Native events ----------
@@ -605,6 +630,14 @@ const handlers = {
   listening(ev) {
     showEars(ev.code);
   },
+  /** The app went off screen or came back. */
+  screen(ev) {
+    ar.screen(ev.on);
+  },
+  /** The device's own question about the camera was answered. */
+  camera() {
+    ar.answered();
+  },
 };
 
 /** The microphone badge: on (listening), silent (switched off at the device), denied, off, failed. */
@@ -661,7 +694,7 @@ ritual = startRitual($('#ritual'), {
   wands: () => [...players.values()].filter((p) => !p.pretend),
   say,
   chime,
-  onLock: (player) => stage.joinFx(player.avatar),
+  onLock: (player) => stage.joinFx(player.figure),
   onPhase: () => renderStatus(),
   onEnd({ changed }) {
     lastProgressAt = performance.now();
@@ -670,6 +703,52 @@ ritual = startRitual($('#ritual'), {
     say(LINES.ready, { now: true });
     lessons.skip(0); // show the card again and say what is on it
   },
+});
+
+// ---------- AR mode ----------
+
+// The badge: [look, words]. Tapping it turns AR mode on and off, or asks for the camera.
+const AR_BADGE = {
+  ready: ['on', 'AR mode'],
+  looking: ['on', 'AR mode: step into view'],
+  on: ['on live', 'AR mode'],
+  off: ['muted', 'AR mode off'],
+  denied: ['muted', 'Tap to allow the camera'],
+  covered: ['muted', 'AR mode: camera is covered'],
+  failed: ['muted', 'AR mode: no camera'],
+};
+
+ar = startAr({
+  stage,
+  players,
+  onState(code) {
+    const badge = $('#ar');
+    const [look, words] = AR_BADGE[code] || [];
+    badge.hidden = !look;
+    badge.className = look || '';
+    $('#ar-text').textContent = words || '';
+  },
+  onShow(on) {
+    document.body.classList.toggle('ar', on);
+    frameScene();
+    chime('page');
+    for (const p of players.values()) {
+      p.setCasting(p.catcher.drawing);
+      if (on && !p.pretend && p.figure !== p.avatar) stage.joinFx(p.figure);
+    }
+  },
+  // Light the tip in its wizard's colour: pretty, and something for the camera to follow.
+  onHeld(player) {
+    if (performance.now() - player.lastCast.at < AFTER_CAST_MS) return;
+    player.wand.runMacro(new Macro().ledHex(LED.TIP, hex6(player.design.trim), 5000)).catch(() => {});
+  },
+  onTip: () => toast('The wands were the other way round. Fixed, and remembered.'),
+});
+$('#ar').addEventListener('click', () => {
+  const asking = ar.state === 'denied';
+  if (asking) bridge?.look?.();
+  const on = ar.toggle();
+  if (!asking) toast(on ? 'AR mode is on: pick up a wand and step into view' : 'AR mode is off, and so is the camera');
 });
 
 // The first time real wands meet a circle whose tip setting nobody has
@@ -822,6 +901,12 @@ function refreshTelemetry() {
   rows.push(`up      ${formatUptime(now)}${gripPreset ? ` · grip ${gripPreset}` : ''}`);
   rows.push(`casting <span class="dim">${easeName} · tip ${alignment().tip} (${tipSource()}${ritual.last.at ? `, ${ritual.last.votes} held up` : ''}) · card</span> ${spellName(lessons.aim)}`);
   rows.push(`scene   ${players.size} wand${players.size === 1 ? '' : 's'} · ${fps} fps`);
+  const eye = ar.report;
+  rows.push(`AR      ${eye.state}${eye.failure ? ` (${eye.failure})` : ''} · ${eye.people} in view · look ${eye.ms[eye.several ? 1 : 0]} ms every ${eye.every} · shown ${eye.delay} ms late`);
+  for (const w of eye.wands) {
+    rows.push(`<span class="dim">        ${w.name} ${w.match ? `in hand ${w.match.person}${w.match.side}${w.match.sure ? '' : '?'}` : 'in nobody’s hand'}`
+      + ` · ${w.likes.map(([k, v]) => `${k} ${v}`).join(' ')} · ${w.heading ? `heading by ${w.heading.by} ${w.heading.agree}` : 'heading not found yet'}</span>`);
+  }
 
   for (const [id, p] of players) {
     const s = stats.get(id);
@@ -899,6 +984,7 @@ if (params.has('telemetry')) setTelemetry(true);
 stage.onFrame((dt) => {
   frames++;
   ritual.tick();
+  ar.tick(dt);
   for (const p of players.values()) p.frame(dt);
   for (const p of departing) {
     p.avatar.update(dt, null);
@@ -908,7 +994,7 @@ stage.onFrame((dt) => {
 setInterval(() => { for (const p of players.values()) p.watchdog(); }, 2000);
 
 // For poking at from chrome://inspect (adb) or a desktop devtools console.
-window.wandCircle = { stage, players, lessons, heard, ritual, voiceCheck };
+window.wandCircle = { stage, players, lessons, heard, ritual, ar, voiceCheck };
 listenInBrowser(heard);
 
 // A card nobody has got for a while: say how to draw it again.

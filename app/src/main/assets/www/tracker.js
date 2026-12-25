@@ -32,6 +32,14 @@ export const TIP_CANDIDATES = ['+x', '-x', '+y', '-y'];
 
 const STORE = 'tv-wand:';
 
+// What earlier versions of the app remembered, under the page's old address
+// (see MainActivity.carry). Anything remembered since then counts for more.
+try {
+  for (const [key, value] of Object.entries(JSON.parse(window.TvWandNative?.carried?.() || '{}'))) {
+    if (key.startsWith(STORE) && localStorage.getItem(key) === null) localStorage.setItem(key, value);
+  }
+} catch { /* start afresh */ }
+
 export function recall(name) {
   try { return localStorage.getItem(STORE + name); } catch { return null; }
 }
@@ -129,6 +137,7 @@ export class MotionTracker {
     this.period = 1 / 220; // seconds per sample, re-measured every second
     this.lastSampleAt = 0;
     this.autoRecenter = true;
+    this._past = []; // the last second: { t, q, up }, for lining up with the camera (see at)
     /**
      * Called for every sample once the orientation is known:
      * (timeMs, q, tipSpeed, yawOffset) where q is body -> world *before*
@@ -156,6 +165,24 @@ export class MotionTracker {
   /** Samples arrived recently. A sleeping or idle wand stops streaming. */
   get live() {
     return performance.now() - this.lastSampleAt < 1500;
+  }
+
+  /**
+   * How the wand was held at time t (ms), within the last second: { q, up },
+   * where q is before recentring and up is the accelerometer's reading (g, raw
+   * axes). Null when nothing is known from around then.
+   */
+  at(t) {
+    const past = this._past;
+    let i = past.length - 1;
+    while (i > 0 && past[i].t > t) i--;
+    return i >= 0 && Math.abs(past[i].t - t) < 400 ? past[i] : null;
+  }
+
+  /** Turn "straight ahead" by this much (radians, to the left). */
+  turn(angle) {
+    this.yawOffset = Math.atan2(Math.sin(this.yawOffset + angle), Math.cos(this.yawOffset + angle));
+    this.q = quatMultiply(quatFromYaw(this.yawOffset), this.filter.q);
   }
 
   /** Is the wand at rest? If it has been for long enough, its gyro reading is the offset. */
@@ -204,6 +231,7 @@ export class MotionTracker {
       this._generation = generation;
       this.filter.reset();
       this.recenterNext = true;
+      this._past = [];
     }
 
     // A packet's samples were taken one period apart, ending about now.
@@ -229,6 +257,10 @@ export class MotionTracker {
       }
     }
     this.q = quatMultiply(quatFromYaw(this.yawOffset), this.filter.q);
+    if (this.filter.ready) {
+      this._past.push({ t: now, q: this.filter.q, up: this.rawUp.slice() });
+      while (now - this._past[0].t > 1000) this._past.shift();
+    }
 
     // Undo yaw drift whenever the wand is resting (see CORRECT_RATE above).
     const dt = this._lastPushAt ? Math.max(0, (now - this._lastPushAt) / 1000) : 0;

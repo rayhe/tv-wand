@@ -17,6 +17,10 @@
          phrases on the device; it is not recorded and it goes nowhere. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
+    <!-- For AR mode, while a wand is in somebody's hand. The picture is looked at
+         on the device; it is not recorded and it goes nowhere. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+
     <!-- An always-on display starts itself again after a reboot. -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
@@ -24,6 +28,8 @@
          and with a relay the device's own radio is not used at all. -->
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
     <uses-feature android:name="android.software.leanback" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
 

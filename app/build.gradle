@@ -7,6 +7,10 @@ plugins {
 // the app builds exactly as before, and does not listen.
 def speech = file('libs/sherpa-onnx-2.0.4.aar').exists() && file('src/speech/assets/kws/encoder.int8.onnx').exists()
 
+// AR mode needs a tracker that finds people in the camera's picture, fetched
+// by tools/get_tracker.py. Without it there is no AR mode and no badge for it.
+def tracker = file('src/camera/assets/www/vendor/mediapipe/vision_bundle.mjs').exists()
+
 android {
     namespace 'io.github.rayhe.tvwand'
     compileSdk 35
@@ -16,8 +20,8 @@ android {
         applicationId 'io.github.rayhe.tvwand'
         minSdk 26
         targetSdk 35
-        versionCode 6
-        versionName '0.6.0'
+        versionCode 7
+        versionName '0.7.0'
         ndk {
             // The speech library also comes for x86; TVs and Portals are ARM.
             abiFilters 'arm64-v8a', 'armeabi-v7a'
@@ -28,6 +32,7 @@ android {
         main {
             java.srcDirs += speech ? 'src/speech/java' : 'src/nospeech/java'
             if (speech) assets.srcDirs += 'src/speech/assets'
+            if (tracker) assets.srcDirs += 'src/camera/assets'
         }
     }
 

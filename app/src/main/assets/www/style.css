@@ -373,6 +373,47 @@ body.telemetry #ears, body.ritual #ears { display: none; }
 @keyframes listening { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.12); } }
 @keyframes heard { 0% { transform: scale(1.6); } 100% { transform: scale(1); } }
 
+/* The AR mode badge: on, looking for somebody, or off. Tap to switch. */
+#ar {
+  position: fixed;
+  right: 5vw;
+  bottom: 9vh;
+  display: flex;
+  align-items: center;
+  gap: 1vh;
+  padding: 0.9vh 2vh 0.9vh 1.2vh;
+  border: 0;
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--gold);
+  font-family: var(--plain);
+  font-size: 2.2vh;
+  font-weight: 700;
+  cursor: none;
+  z-index: 4;
+}
+#ar[hidden] { display: none; }
+#ar svg { width: 3.8vh; height: 3.8vh; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+#ar .ar-hat { fill: currentColor; stroke: none; }
+#ar .ar-off { display: none; stroke: #ff8f8f; stroke-width: 2.4; }
+#ar.live { background: var(--gold); color: #1a1030; box-shadow: 0 0 3vh rgba(226, 183, 93, 0.7); }
+#ar.muted { color: var(--muted); }
+#ar.muted .ar-off { display: block; }
+body.ritual #ar { display: none; }
+
+/* The camera's own element. The scene draws the picture (ar.js); this only has to be running. */
+.ar-eye { position: fixed; left: 0; top: 0; width: 2px; height: 2px; opacity: 0; pointer-events: none; }
+
+/* In AR mode the picture is the point: everything drawn over it makes way. */
+body.ar #title { opacity: 0; }
+body.ar .quiet { opacity: 0; }
+body.ar #lesson, body.ar #ritual { zoom: 0.68; left: 3vw; }
+body.ar.card-right #lesson, body.ar.card-right #ritual { left: auto; right: 3vw; }
+body.ar #vignette { opacity: 0.45; }
+body.ar #status { padding: 1vh 3vh 1.1vh; }
+body.ar #status-main { font-size: 3vh; }
+body.ar #status-sub { display: none; }
+
 /* Darker corners pull the eye to the circle. */
 #vignette {
   position: fixed;

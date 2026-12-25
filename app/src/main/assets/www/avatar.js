@@ -73,7 +73,7 @@ export function designFor(key, kind = null) {
 
 // ---------- Geometry helpers ----------
 
-function mat(color, extra = {}) {
+export function mat(color, extra = {}) {
   return new THREE.MeshStandardMaterial({ color, roughness: 0.85, metalness: 0, flatShading: true, ...extra });
 }
 
@@ -106,6 +106,67 @@ export function glowMap() {
   glowTexture = new THREE.CanvasTexture(c);
   glowTexture.colorSpace = THREE.SRGBColorSpace;
   return glowTexture;
+}
+
+/** The pointed hat, built from stacked frustums that each bend a little. It sits on y = 0. */
+export function hatFor(d) {
+  const trim = mat(d.trim, { roughness: 0.5, metalness: 0.3 });
+  const hatMat = mat(d.robe, { roughness: 0.9 });
+  const hat = new THREE.Group();
+  hat.rotation.z = d.hatTilt * 0.3;
+  const brim = new THREE.Mesh(new THREE.CylinderGeometry(d.kind === 'witch' ? 0.3 : 0.25, 0.27, 0.02, 20), hatMat);
+  hat.add(brim);
+  const band = new THREE.Mesh(new THREE.CylinderGeometry(0.152, 0.155, 0.04, 16), trim);
+  band.position.y = 0.03;
+  hat.add(band);
+  const tall = d.kind === 'witch' ? 0.62 : 0.5;
+  const radii = [0.15, 0.11, 0.07, 0.035, 0.004];
+  let parent = hat;
+  let y = 0.01;
+  for (let i = 0; i < 4; i++) {
+    const h = tall / 4;
+    const seg = new THREE.Group();
+    seg.position.y = y;
+    seg.rotation.x = i === 0 ? 0 : -0.12 - (d.kind === 'witch' ? 0.1 : 0.03) * i;
+    seg.rotation.z = d.hatTilt * (i / 4);
+    parent.add(seg);
+    const mesh = new THREE.Mesh(new THREE.CylinderGeometry(radii[i + 1], radii[i], h, 12), hatMat);
+    mesh.position.y = h / 2;
+    seg.add(mesh);
+    parent = seg;
+    y = h;
+  }
+  if (d.kind === 'wizard') {
+    const star = new THREE.Mesh(new THREE.OctahedronGeometry(0.035), mat(0xffe08a, { emissive: 0x806020 }));
+    star.position.set(0, 0.12, 0.125);
+    hat.add(star);
+  } else {
+    // A bow on the hat band.
+    for (const s of [-1, 1]) {
+      const loop = new THREE.Mesh(new THREE.ConeGeometry(0.04, 0.075, 4), trim);
+      loop.rotation.z = s * Math.PI / 2; // points in, towards the knot
+      loop.position.set(s * 0.04, 0.035, 0.16);
+      hat.add(loop);
+    }
+    const knot = new THREE.Mesh(new THREE.SphereGeometry(0.018, 6, 5), trim);
+    knot.position.set(0, 0.035, 0.162);
+    hat.add(knot);
+  }
+  return hat;
+}
+
+/** A wizard's beard and moustache, hung from the mouth at the origin. */
+export function beardFor(d) {
+  const beardMat = mat(d.beard);
+  const g = new THREE.Group();
+  const beard = new THREE.Mesh(new THREE.ConeGeometry(0.12, 0.42, 8), beardMat);
+  beard.rotation.x = Math.PI - 0.25; // point down, tip forward over the chest
+  beard.position.set(0, -0.235, -0.035);
+  g.add(beard);
+  const tache = new THREE.Mesh(new THREE.TorusGeometry(0.05, 0.016, 5, 10, Math.PI), beardMat);
+  tache.rotation.z = Math.PI;
+  g.add(tache);
+  return g;
 }
 
 export const WAND_TIP = 0.34; // wand-local X of the tip, metres
@@ -212,15 +273,9 @@ export class Avatar {
     this.head.add(nose);
 
     if (d.kind === 'wizard') {
-      const beardMat = mat(d.beard);
-      const beard = new THREE.Mesh(new THREE.ConeGeometry(0.12, 0.42, 8), beardMat);
-      beard.rotation.x = Math.PI - 0.25; // point down, tip forward over the chest
-      beard.position.set(0, -0.27, 0.08);
+      const beard = beardFor(d);
+      beard.position.set(0, -0.035, 0.115);
       this.head.add(beard);
-      const tache = new THREE.Mesh(new THREE.TorusGeometry(0.05, 0.016, 5, 10, Math.PI), beardMat);
-      tache.rotation.z = Math.PI;
-      tache.position.set(0, -0.035, 0.115);
-      this.head.add(tache);
     } else {
       const hairMat = mat(d.hair, { side: THREE.DoubleSide });
       // Tilted back so its front edge sits above the eyes.
@@ -252,50 +307,9 @@ export class Avatar {
       }
     }
 
-    // Pointed hat, built from stacked frustums that each bend a little.
-    const hatMat = mat(d.robe, { roughness: 0.9 });
-    const hat = new THREE.Group();
+    const hat = hatFor(d);
     hat.position.y = 0.075;
-    hat.rotation.z = d.hatTilt * 0.3;
     this.head.add(hat);
-    const brim = new THREE.Mesh(new THREE.CylinderGeometry(d.kind === 'witch' ? 0.3 : 0.25, 0.27, 0.02, 20), hatMat);
-    hat.add(brim);
-    const band = new THREE.Mesh(new THREE.CylinderGeometry(0.152, 0.155, 0.04, 16), trim);
-    band.position.y = 0.03;
-    hat.add(band);
-    const tall = d.kind === 'witch' ? 0.62 : 0.5;
-    const radii = [0.15, 0.11, 0.07, 0.035, 0.004];
-    let parent = hat;
-    let y = 0.01;
-    for (let i = 0; i < 4; i++) {
-      const h = tall / 4;
-      const seg = new THREE.Group();
-      seg.position.y = y;
-      seg.rotation.x = i === 0 ? 0 : -0.12 - (d.kind === 'witch' ? 0.1 : 0.03) * i;
-      seg.rotation.z = d.hatTilt * (i / 4);
-      parent.add(seg);
-      const mesh = new THREE.Mesh(new THREE.CylinderGeometry(radii[i + 1], radii[i], h, 12), hatMat);
-      mesh.position.y = h / 2;
-      seg.add(mesh);
-      parent = seg;
-      y = h;
-    }
-    if (d.kind === 'wizard') {
-      const star = new THREE.Mesh(new THREE.OctahedronGeometry(0.035), mat(0xffe08a, { emissive: 0x806020 }));
-      star.position.set(0, 0.12, 0.125);
-      hat.add(star);
-    } else {
-      // A bow on the hat band.
-      for (const s of [-1, 1]) {
-        const loop = new THREE.Mesh(new THREE.ConeGeometry(0.04, 0.075, 4), trim);
-        loop.rotation.z = s * Math.PI / 2; // points in, towards the knot
-        loop.position.set(s * 0.04, 0.035, 0.16);
-        hat.add(loop);
-      }
-      const knot = new THREE.Mesh(new THREE.SphereGeometry(0.018, 6, 5), trim);
-      knot.position.set(0, 0.035, 0.162);
-      hat.add(knot);
-    }
 
     // Arms. The avatar faces +Z, so +X is its left hand: screen-right, the wand side.
     this.wandArm = this._arm(1, robe, trim, skin);
