@@ -25,7 +25,14 @@ const SURE = 0.64; // likeness it takes to say a wand is in a hand...
 const CLEAR = 0.12; // ...and by how much it must beat the next person's
 const SWITCH = 0.18; // and to take it out of a hand it was thought to be in
 const SWITCH_LOOKS = 5; // for this many looks running
-const DOUBT = 0.35; // a person whose hands move less like the wand than this is probably not holding it...
+// Children wave from the wrist, and then the hand does only part of what the
+// wand does: no single moment is convincing, but the holder is still ahead of
+// everybody else over several seconds.
+const TRUST_S = 10; // seconds of waving that are weighed
+const TRUST_FROM_S = 4; // and how many it takes to say anything
+const TRUST = 0.35; // likeness over that time it takes to think a wand is a person's...
+const AHEAD = 0.12; // ...and by how much they must be ahead of everybody else
+const DOUBT = 0.25; // below this it is probably not theirs...
 const DOUBT_LOOKS = 5; // ...if that goes on for this many looks
 
 /** A value per 50 ms, by the clock. */
@@ -168,6 +175,8 @@ export class Pairing {
     this.belief = new Map(); // "wand|person:side" -> smoothed likeness
     this.held = new Map(); // wand id -> { person, side, sure }
     this.rival = new Map(); // wand id -> { key, looks }
+    this.trust = new Map(); // "wand|person" -> { v, secs }: likeness of their better hand, over seconds of waving
+    this.matchedAt = 0;
     this.doubts = new Map(); // wand id -> looks the only person in view has moved nothing like it
   }
 
@@ -200,22 +209,42 @@ export class Pairing {
     }
     for (const [wand, h] of this.held) if (!ids.has(wand) || !here.has(`${h.person}:${h.side}`)) this.held.delete(wand);
 
+    const dt = Math.min(0.5, Math.max(0, (now - this.matchedAt) / 1000));
+    this.matchedAt = now;
+    const known = new Set([...people, ...away].map((p) => String(p.id)));
+    for (const key of this.trust.keys()) {
+      const [wand, person] = key.split('|');
+      if (!ids.has(wand) || !known.has(person)) this.trust.delete(key);
+    }
+    const trustOf = (wand, person) => {
+      const x = this.trust.get(`${wand}|${person}`);
+      return x && x.secs >= TRUST_FROM_S ? x.v : null;
+    };
+
     const offers = [];
     for (const { id, motion } of wands) {
       let busy = 0;
       const end = Math.floor(now / BIN_MS) - 2;
       for (let b = end - 30; b < end; b++) if (motion.series.has(b)) busy += motion.series.get(b, 0) / 30;
       for (const person of people) {
+        let best = null;
         for (const side of ['L', 'R']) {
           const key = `${id}|${person.id}:${side}`;
           let b = this.belief.get(key);
           const like = busy > BUSY ? likeness(motion.series, this.hands.get(`${person.id}:${side}`)?.series ?? EMPTY, now) : null;
           if (like !== null) {
+            best = Math.max(best ?? -1, like);
             const k = 0.14 + 0.2 * Math.min(1, busy / 2.5);
             b = b === undefined ? like * 0.6 : b + (like - b) * k;
             this.belief.set(key, b);
           }
           offers.push({ wand: id, person: person.id, side, key: `${person.id}:${side}`, like: b ?? null, fresh: like !== null });
+        }
+        if (best !== null) {
+          const x = this.trust.get(`${id}|${person.id}`) ?? { v: 0, secs: 0 };
+          x.secs = Math.min(TRUST_S, x.secs + dt);
+          x.v += (best - x.v) * Math.min(1, dt / Math.max(dt, x.secs));
+          this.trust.set(`${id}|${person.id}`, x);
         }
       }
     }
@@ -244,10 +273,10 @@ export class Pairing {
       if (!now_.sure && current && current.like === null) now_.side = this._likelyHand(people.find((p) => p.id === now_.person), now_.side, now);
       // Moving nothing like the wand: somebody out of view has it. (Only while
       // the wand is busy: a wand held still says nothing either way.)
-      const likes = mine.filter((o) => o.person === now_.person && o.like !== null).map((o) => o.like);
+      const trust = trustOf(wand, now_.person);
       const busy = mine.some((o) => o.fresh);
       const doubted = this.doubts.get(wand) ?? 0;
-      const doubt = !likes.length || Math.max(...likes) >= DOUBT ? 0 : busy ? doubted + 1 : doubted;
+      const doubt = trust === null || trust >= DOUBT ? 0 : busy ? doubted + 1 : doubted;
       this.doubts.set(wand, doubt);
       if (doubt >= DOUBT_LOOKS) this.held.delete(wand);
       else taken.add(now_.person);
@@ -261,20 +290,24 @@ export class Pairing {
       this.doubts.delete(o.wand);
       taken.add(o.person);
     }
-    // One wand and one person left over: it is theirs, unless they move nothing
-    // like it, or there was somebody else a moment ago.
-    const wandsLeft = wands.filter((w) => !this.held.has(w.id));
-    const peopleLeft = people.filter((p) => !taken.has(p.id));
-    if (wandsLeft.length === 1 && peopleLeft.length === 1 && !away.length) {
-      const { id } = wandsLeft[0];
-      const person = peopleLeft[0];
-      const mine = offers.filter((o) => o.wand === id && o.person === person.id);
-      const likes = mine.map((o) => o.like).filter((l) => l !== null);
-      if (!likes.length || Math.max(...likes) > SURE) {
-        const side = likes.length ? mine[0].side : this._likelyHand(person, null, now);
-        this.held.set(id, { person: person.id, side, sure: false });
-        this.doubts.delete(id);
+    // Then whoever has been most like the wand for a while: a guess, given up
+    // at once for a better one. People who were here a moment ago count too:
+    // while one of them is missing, their wand does not go to somebody else.
+    for (const { id } of wands) {
+      if (this.held.has(id)) continue;
+      const free = people.filter((p) => !taken.has(p.id));
+      const ranks = [...free, ...away].map((p) => ({ p, trust: trustOf(id, p.id) })).filter((x) => x.trust !== null).sort((a, b) => b.trust - a.trust);
+      let person = null;
+      if (ranks.length) {
+        if (ranks[0].trust >= TRUST && ranks[0].trust - (ranks[1]?.trust ?? 0) >= AHEAD && free.includes(ranks[0].p)) person = ranks[0].p;
+      } else if (free.length === 1 && !away.length && wands.filter((w) => !this.held.has(w.id)).length === 1) {
+        person = free[0]; // nothing to go by yet, and nobody else it could be
       }
+      if (!person) continue;
+      const mine = offers.filter((o) => o.wand === id && o.person === person.id && o.like !== null);
+      this.held.set(id, { person: person.id, side: mine.length ? mine[0].side : this._likelyHand(person, null, now), sure: false });
+      this.doubts.delete(id);
+      taken.add(person.id);
     }
     return this.held;
   }

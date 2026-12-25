@@ -184,7 +184,9 @@ gold ring ("Tap to allow the camera"), and tapping it puts the question again, w
 - *Whose wand is whose* (`pairing.js`). A wand says how it turns and the camera sees how each hand
   moves; the wand is in the hand that does the same thing at the same time. Between two looks a hand
   is only known by where it got to, so the wand is measured by the same stretch of time. A second or two of waving
-  settles it. A wand whose movement matches nobody in view is left without an owner, and so is one
+  settles it. Somebody who waves from the wrist moves their hand much less than the wand; then it goes
+  to whoever has been most like it over some ten seconds, as a guess that is given up for a better one.
+  A wand whose movement matches nobody in view is left without an owner, and so is one
   that several people match because they are all waving in step.
 - *Setting the wand straight* (`calibrate.js`). A wand knows up from down but not which way it faces.
   The forearm holding it gives that to within some ten degrees. While AR mode is on, each wand's tip
