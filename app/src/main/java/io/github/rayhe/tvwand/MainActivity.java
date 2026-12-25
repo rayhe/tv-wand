@@ -331,6 +331,23 @@ public final class MainActivity extends Activity implements WandManager.Listener
         }
     }
 
+    /**
+     * Whether the viewer lets the app use the camera: "allowed", "ask" (nobody
+     * has been asked yet), "refused", or "blocked" (refused, and the device will
+     * not ask again: only its own settings can change that).
+     */
+    private String cameraAnswer() {
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) return "allowed";
+        if (shouldShowRequestPermissionRationale(Manifest.permission.CAMERA)) return "refused";
+        return getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("cameraRefused", false) ? "blocked" : "ask";
+    }
+
+    private void reportCamera() {
+        JSONObject ev = event("camera");
+        put(ev, "code", cameraAnswer());
+        post(ev);
+    }
+
     /** Whether anybody can see the page: the camera is off when nobody can. */
     private void reportScreen() {
         JSONObject ev = event("screen");
@@ -481,7 +498,11 @@ public final class MainActivity extends Activity implements WandManager.Listener
         if (requestCode == REQ_CAMERA) {
             PermissionRequest request = cameraWanted;
             cameraWanted = null;
+            if (results.length > 0 && results[0] != PackageManager.PERMISSION_GRANTED) {
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("cameraRefused", true).apply();
+            }
             if (request != null) cameraFor(request); // granted, or denied: it has been asked
+            reportCamera();
             return;
         }
         if (requestCode != REQ_PERMISSIONS) return;
@@ -525,7 +546,10 @@ public final class MainActivity extends Activity implements WandManager.Listener
         if (relay == null && permitted && pageReady) wands.start();
         if (pageReady) startListening(false);
         onScreen = true;
-        if (pageReady) reportScreen();
+        if (pageReady) {
+            reportScreen();
+            reportCamera(); // it may have been changed in the device's settings
+        }
         pinIfAsked();
     }
 
@@ -690,10 +714,20 @@ public final class MainActivity extends Activity implements WandManager.Listener
             });
         }
 
-        /** The page's AR badge was tapped after the camera was refused: ask again. */
+        /** The page's AR badge was tapped and the camera is not allowed yet: ask, there and then. */
         @JavascriptInterface
         public void look() {
-            runOnUiThread(() -> cameraAsked = false);
+            runOnUiThread(() -> {
+                cameraAsked = true;
+                if ("allowed".equals(cameraAnswer())) reportCamera();
+                else requestPermissions(new String[] {Manifest.permission.CAMERA}, REQ_CAMERA);
+            });
+        }
+
+        /** What cameraAnswer() says, for a page that has just loaded. */
+        @JavascriptInterface
+        public String camera() {
+            return cameraAnswer();
         }
 
         /** From move.html: the settings kept at the page's old address, as JSON. */

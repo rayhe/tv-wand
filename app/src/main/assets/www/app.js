@@ -634,9 +634,11 @@ const handlers = {
   screen(ev) {
     ar.screen(ev.on);
   },
-  /** The device's own question about the camera was answered. */
-  camera() {
-    ar.answered();
+  /** The device's own question about the camera was answered, or its settings were changed. */
+  camera(ev) {
+    const news = ev.code === 'allowed' && ar.allowed !== 'allowed';
+    ar.answered(ev.code);
+    if (news) toast('AR mode is on: pick up a wand and step into view');
   },
 };
 
@@ -709,11 +711,13 @@ ritual = startRitual($('#ritual'), {
 
 // The badge: [look, words]. Tapping it turns AR mode on and off, or asks for the camera.
 const AR_BADGE = {
+  ask: ['wanted', 'Tap for AR mode'],
   ready: ['on', 'AR mode'],
   looking: ['on', 'AR mode: step into view'],
   on: ['on live', 'AR mode'],
   off: ['muted', 'AR mode off'],
-  denied: ['muted', 'Tap to allow the camera'],
+  denied: ['wanted', 'Tap to allow the camera'],
+  blocked: ['muted', 'Camera blocked in Settings'],
   covered: ['muted', 'AR mode: camera is covered'],
   failed: ['muted', 'AR mode: no camera'],
 };
@@ -721,6 +725,7 @@ const AR_BADGE = {
 ar = startAr({
   stage,
   players,
+  permission: bridge?.camera?.(),
   onState(code) {
     const badge = $('#ar');
     const [look, words] = AR_BADGE[code] || [];
@@ -745,10 +750,11 @@ ar = startAr({
   onTip: () => toast('The wands were the other way round. Fixed, and remembered.'),
 });
 $('#ar').addEventListener('click', () => {
-  const asking = ar.state === 'denied';
-  if (asking) bridge?.look?.();
+  const blocked = ar.state === 'blocked';
   const on = ar.toggle();
-  if (!asking) toast(on ? 'AR mode is on: pick up a wand and step into view' : 'AR mode is off, and so is the camera');
+  if (blocked) toast('For AR mode, allow the camera for Wand Circle in Settings, under Apps');
+  if (on && ar.allowed && ar.allowed !== 'allowed') bridge.look(); // the device puts its question; camera() has the answer
+  else if (!blocked) toast(on ? 'AR mode is on: pick up a wand and step into view' : 'AR mode is off, and so is the camera');
 });
 
 // The first time real wands meet a circle whose tip setting nobody has

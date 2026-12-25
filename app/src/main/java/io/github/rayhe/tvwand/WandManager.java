@@ -45,7 +45,9 @@ import java.util.UUID;
  * Finds every Magic Caster Wand in range and keeps it connected.
  *
  * Scanning never stops while the app is in front, so a wand that wakes up
- * (or comes back after sleeping) is picked up within a second or two.
+ * (or comes back after sleeping) is picked up within a second or two. A scan
+ * can go deaf without anything failing, so it is watched: something is always
+ * advertising somewhere near, and silence means a fresh scan is due.
  * Where a device has Bluetooth LE but keeps it from apps (a Meta Portal),
  * LeAccess reaches it first; the rest is the same everywhere.
  * Connections are opened one at a time, because most Bluetooth stacks fail
@@ -85,6 +87,16 @@ final class WandManager {
     // A wand that has failed this many times in a row is tried on quietly: the
     // page hears of it again only once it is ready.
     private static final int NOT_ANSWERING = 5;
+    private static final long WATCH_MS = 1_000;
+    private static final long DEAF_MS = 4_000; // hearing nobody at all for this long is not normal
+    private static final long DEAF_MAX_MS = 5 * 60_000; // unless it goes on: then there is nobody to hear
+    private static final long PENDING_MS = 4_000; // a waiting connection should have taken an awake wand by now
+    private static final long GAP_MS = 5_000; // adverts further apart than this are not one waking
+    private static final long ALIVE_MS = 4_000; // a wand that is there answers within this
+    private static final long PING_AGAIN_MS = 60_000;
+    // A wand that comes and goes this fast, this many times in a row, has something wrong with it.
+    private static final long FAINT_MS = 45_000;
+    private static final int FAINTS = 3;
     private static final long QUIET_RETRY_MS = 20_000;
 
     private final Context ctx;
@@ -96,6 +108,7 @@ final class WandManager {
     private final ArrayDeque<Wand> connectQueue = new ArrayDeque<>();
     private final Map<String, Long> retryAfter = new HashMap<>();
     private final Map<String, Integer> failures = new HashMap<>(); // attempts in a row that did not get to ready
+    private final Map<String, Integer> faints = new HashMap<>(); // visits in a row that were over at once
     private Wand connecting;
     private boolean running;
     private boolean scanning;
@@ -105,8 +118,9 @@ final class WandManager {
      * Wands to reach by address where scanning does not work (some Android TV
      * boxes scan badly or not at all).
      *
-     * A Meta Portal does not need them: once LeAccess has reached its
-     * Bluetooth LE, it scans like anything else.
+     * A Meta Portal scans like anything else once LeAccess has reached its
+     * Bluetooth LE, but its scans have gone deaf before now, so there every
+     * wand that has been in the circle is remembered here: a second way in.
      *
      * These use a background connection (autoConnect), for two reasons. It
      * waits for as long as it takes for the wand to wake up, where a direct
@@ -121,6 +135,7 @@ final class WandManager {
     private static final String PREF_KNOWN = "knownWands";
     private static final long KNOWN_PUMP_MS = 10_000;
     private static final long KNOWN_RETRY_MS = 2_000;
+    private static final int KNOWN_MAX = 8;
 
     WandManager(Context ctx, Listener listener) {
         this.ctx = ctx.getApplicationContext();
@@ -139,12 +154,24 @@ final class WandManager {
             listener.onStatus("bad-address", "Not a Bluetooth address: " + mac);
             return;
         }
-        if (known.add(id)) {
-            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                    .putStringSet(PREF_KNOWN, new LinkedHashSet<>(known)).apply(); // a copy: prefs keep the instance
-        }
+        if (known.add(id)) saveKnown();
         listener.onStatus("known-wand", "Waiting for wand " + id);
         if (running) pumpKnown();
+    }
+
+    private void saveKnown() {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putStringSet(PREF_KNOWN, new LinkedHashSet<>(known)).apply(); // a copy: prefs keep the instance
+    }
+
+    /** This wand has been in the circle. Where scans are not to be trusted, wait for it by address from now on. */
+    private void remember(String id) {
+        if (!LeAccess.needed(ctx, adapter) || !known.add(id)) return;
+        for (String old : new ArrayList<>(known)) {
+            if (known.size() <= KNOWN_MAX) break;
+            if (!wands.containsKey(old) || !wands.get(old).linked) known.remove(old);
+        }
+        saveKnown();
     }
 
     Set<String> knownWands() {
@@ -268,6 +295,9 @@ final class WandManager {
     };
     private int variant;
     private int scanFailures;
+    private long scanSince;
+    private long heardAt; // when anything at all was last heard, wand or not
+    private long deafAfter = DEAF_MS;
 
     private void startScan() {
         if (!running || scanning || !adapter.isEnabled()) return;
@@ -301,6 +331,9 @@ final class WandManager {
             return;
         }
         scanning = true;
+        scanSince = heardAt = SystemClock.elapsedRealtime();
+        main.removeCallbacks(watchScan);
+        main.postDelayed(watchScan, WATCH_MS);
         listener.onStatus("scanning", "Looking for wands");
         main.removeCallbacks(restartScan);
         main.postDelayed(restartScan, SCAN_RESTART_MS);
@@ -313,6 +346,7 @@ final class WandManager {
 
     private void stopScan() {
         main.removeCallbacks(restartScan);
+        main.removeCallbacks(watchScan);
         if (!scanning) return;
         scanning = false;
         BluetoothLeScanner scanner = adapter.getBluetoothLeScanner();
@@ -323,6 +357,27 @@ final class WandManager {
         stopScan();
         startScan();
     };
+
+    private final Runnable watchScan = this::watchScan;
+
+    /** Is the scan hearing anything? If not, clear up after earlier ones and start again. */
+    private void watchScan() {
+        if (!running || !scanning) return;
+        long now = SystemClock.elapsedRealtime();
+        if (connecting != null) heardAt = now; // the radio is busy with that
+        long silent = now - heardAt;
+        if (silent < deafAfter) {
+            if (silent < WATCH_MS && now - scanSince > 2 * DEAF_MS) deafAfter = DEAF_MS; // hearing well
+            main.postDelayed(watchScan, WATCH_MS);
+            return;
+        }
+        deafAfter = Math.min(deafAfter * 2, DEAF_MAX_MS); // or it may just be quiet here
+        int number = LeAccess.scanNumber(adapter.getBluetoothLeScanner(), scanCallback);
+        Log.i(TAG, "scan " + number + " has heard nothing for " + silent / 1000 + " s; starting a fresh one");
+        stopScan();
+        LeAccess.sweep(number);
+        startScan();
+    }
 
     private final ScanCallback scanCallback = new ScanCallback() {
         @Override
@@ -357,9 +412,14 @@ final class WandManager {
 
     private void onAdvert(ScanResult result) {
         if (!running) return;
+        heardAt = SystemClock.elapsedRealtime();
         BluetoothDevice device = result.getDevice();
         String id = device.getAddress();
-        if (wands.containsKey(id)) return;
+        Wand here = wands.get(id);
+        if (here != null) {
+            here.heard(heardAt);
+            return;
+        }
         Long after = retryAfter.get(id);
         if (after != null && SystemClock.elapsedRealtime() < after) return;
 
@@ -432,6 +492,14 @@ final class WandManager {
         boolean ready;
         boolean closed;
         int battery = -1; // the last level read, kept for a page that has not met this wand yet
+        private BluetoothGattCharacteristic batteryLevel;
+        private long readyAt;
+        private long wordAt; // when the wand last sent anything
+        private int packets;
+        private long wakingSince; // adverts from it while its connection was still pending
+        private long wakingAt;
+        private long pingedAt;
+        private final Runnable noAnswer = this::noAnswer;
 
         private final ArrayDeque<Op> ops = new ArrayDeque<>();
         private Op current;
@@ -466,6 +534,31 @@ final class WandManager {
             }
         }
 
+        /** It is advertising although it is meant to be connected, or about to be. */
+        void heard(long now) {
+            if (background && !linked) {
+                if (now - wakingAt > GAP_MS) wakingSince = now;
+                wakingAt = now;
+                if (now - wakingSince < PENDING_MS) return;
+                Log.i(TAG, name + " is awake but its waiting connection has not taken it; connecting directly");
+                release();
+                retryAfter.remove(id); // its next advert, in a moment, does that
+            } else if (ready && batteryLevel != null && now - readyAt > ALIVE_MS
+                    && now - wordAt > ALIVE_MS && now - pingedAt > PING_AGAIN_MS) {
+                // Either it advertises all the time, or it has restarted and forgotten us, which
+                // the radio would take twenty seconds to notice. Something it has to answer will tell.
+                pingedAt = now;
+                main.postDelayed(noAnswer, ALIVE_MS);
+                enqueue(() -> gatt.readCharacteristic(batteryLevel));
+            }
+        }
+
+        private void noAnswer() {
+            Log.i(TAG, name + " is calling again and does not answer: it has restarted");
+            retryMs = 500;
+            drop();
+        }
+
         /** Let the wand go for a reason that is not the wand's doing. */
         void release() {
             blameless = true;
@@ -484,7 +577,9 @@ final class WandManager {
                     listener.onStatus("wake-wand", "Wand " + name.substring(NAME_PREFIX.length()) + " is not answering.");
                 }
             }
+            if (ready) noteVisit();
             boolean wasConnecting = connecting == this;
+            main.removeCallbacks(noAnswer);
             main.removeCallbacks(connectTimeout);
             main.removeCallbacks(opTimeout);
             ops.clear();
@@ -501,6 +596,20 @@ final class WandManager {
             if (wasConnecting) {
                 connecting = null;
                 pumpConnections();
+            }
+        }
+
+        /** For the log, and for a wand that keeps fainting. */
+        private void noteVisit() {
+            long now = SystemClock.elapsedRealtime();
+            Log.i(TAG, name + " was here " + (now - readyAt) / 1000 + " s, " + packets + " packets, the last "
+                    + (now - wordAt) / 1000 + " s ago, battery " + (battery < 0 ? "?" : battery + "%"));
+            if (blameless) return;
+            if (now - readyAt > FAINT_MS) {
+                faints.remove(id);
+            } else if (faints.merge(id, 1, Integer::sum) % FAINTS == 0) {
+                listener.onStatus("wake-wand", "Wand " + name.substring(NAME_PREFIX.length())
+                        + " keeps dropping out. It may need charging.");
             }
         }
 
@@ -558,6 +667,7 @@ final class WandManager {
 
             BluetoothGattService bs = gatt.getService(BATTERY_SERVICE);
             BluetoothGattCharacteristic battery = bs == null ? null : bs.getCharacteristic(BATTERY_LEVEL);
+            batteryLevel = battery;
             if (battery != null) {
                 if ((battery.getProperties() & BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0) {
                     enqueue(() -> enableNotifications(battery));
@@ -570,6 +680,8 @@ final class WandManager {
             });
             enqueue(() -> {
                 ready = true;
+                readyAt = wordAt = SystemClock.elapsedRealtime();
+                remember(id);
                 main.removeCallbacks(connectTimeout);
                 announce();
                 if (connecting == this) {
@@ -616,6 +728,9 @@ final class WandManager {
 
         private void deliver(UUID uuid, byte[] value) {
             if (closed || value == null || value.length == 0) return;
+            packets++;
+            wordAt = SystemClock.elapsedRealtime();
+            main.removeCallbacks(noAnswer);
             if (NOTIFY.equals(uuid)) {
                 listener.onNotify(id, value);
             } else if (BATTERY_LEVEL.equals(uuid)) {

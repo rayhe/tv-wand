@@ -2,6 +2,8 @@ package io.github.rayhe.tvwand;
 
 import android.annotation.SuppressLint;
 import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.le.BluetoothLeScanner;
+import android.bluetooth.le.ScanCallback;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
@@ -22,6 +24,7 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Bluetooth LE on a device that has it but does not say so.
@@ -58,6 +61,7 @@ final class LeAccess {
     private static final String TAG = "WandCircle";
     private static final String GATT = "android.bluetooth.IBluetoothGatt";
     private static final long WAIT_MS = 8_000;
+    private static final int LEFTOVERS = 4; // more than have been seen under one number
 
     private static final Handler main = new Handler(Looper.getMainLooper());
     private static final List<Then> waiting = new ArrayList<>();
@@ -127,6 +131,51 @@ final class LeAccess {
         } catch (Exception | LinkageError e) {
             Log.i(TAG, "le: cannot reach Bluetooth LE here: " + e);
             giveUp();
+        }
+    }
+
+    /**
+     * The number the Bluetooth service gave this scan, or -1 if that cannot be told.
+     * Ask before stopping it, for sweep().
+     */
+    static int scanNumber(BluetoothLeScanner scanner, ScanCallback callback) {
+        if (!standing || scanner == null) return -1;
+        try {
+            Field clients = BluetoothLeScanner.class.getDeclaredField("mLeScanClients");
+            clients.setAccessible(true);
+            Object client = ((Map<?, ?>) clients.get(scanner)).get(callback);
+            if (client == null) return -1;
+            Field number = client.getClass().getDeclaredField("mScannerId");
+            number.setAccessible(true);
+            return number.getInt(client);
+        } catch (Exception | LinkageError e) {
+            Log.i(TAG, "le: cannot tell the scan's number: " + e);
+            return -1;
+        }
+    }
+
+    /**
+     * Clear away what earlier scans left behind under a scan's number, which has
+     * just been stopped.
+     *
+     * Android 9's Bluetooth service keeps a list of who is scanning, and an app
+     * that is killed while it scans (every update does that) can stay in it. The
+     * number is then given out again, and the service, which looks a number up
+     * by taking the first entry that has it, hands everything it hears to the
+     * dead one. Stopping a scan also takes the first entry away, not one's own;
+     * so with two such leftovers each new scan inherits the entry of the one
+     * before it, and the app stays deaf for as long as it runs, with nothing
+     * failing anywhere. Asking again for the number to be forgotten removes the
+     * rest. Asking once too often does nothing.
+     */
+    static void sweep(int number) {
+        Object service = gatt;
+        if (number <= 0 || service == null) return;
+        try {
+            Method forget = Class.forName(GATT).getMethod("unregisterScanner", int.class);
+            for (int i = 0; i < LEFTOVERS; i++) forget.invoke(service, number);
+        } catch (Exception | LinkageError e) {
+            Log.i(TAG, "le: cannot clear old scans: " + e);
         }
     }
 
@@ -255,6 +304,7 @@ final class LeAccess {
                 "Landroid/bluetooth/BluetoothAdapter;",
                 "Landroid/bluetooth/IBluetoothManager",
                 "Landroid/bluetooth/IBluetoothGatt",
+                "Landroid/bluetooth/le/BluetoothLeScanner",
         }});
     }
 }

@@ -397,6 +397,8 @@ body.telemetry #ears, body.ritual #ears { display: none; }
 #ar .ar-hat { fill: currentColor; stroke: none; }
 #ar .ar-off { display: none; stroke: #ff8f8f; stroke-width: 2.4; }
 #ar.live { background: var(--gold); color: #1a1030; box-shadow: 0 0 3vh rgba(226, 183, 93, 0.7); }
+#ar.wanted { box-shadow: 0 0 0 0.3vh var(--gold); animation: wanted 2.4s ease-in-out infinite; }
+@keyframes wanted { 0%, 100% { box-shadow: 0 0 0 0.3vh var(--gold); } 50% { box-shadow: 0 0 0 0.3vh var(--gold), 0 0 3.4vh rgba(226, 183, 93, 0.85); } }
 #ar.muted { color: var(--muted); }
 #ar.muted .ar-off { display: block; }
 body.ritual #ar { display: none; }

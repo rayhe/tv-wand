@@ -44,6 +44,13 @@ connecting then work as they do anywhere else. Nothing has to be set: a Portal f
 its own radio, like a TV. This leans on Android internals, so it is only tried on such a device.
 It was written for Android 9 and would not work from Android 11 on.
 
+Android 9 has a second trap. An app that is killed while it scans, as every `adb install` does, can
+leave its entry in the Bluetooth service's list. The next scan may be given the same number, and then
+everything heard goes to the dead entry: the scan runs, nothing reports an error, and no wand is ever
+found. So the app watches its own scan. If it hears nothing from anybody for four seconds it clears
+that number's leftovers and starts again (`scan 6 has heard nothing for 4 s` in the log). On a Portal
+it also remembers every wand that has joined, and waits for those by address as well.
+
 ### An always-on wand display
 
 With the Portal plugged into a computer over USB, one command keeps the circle on its screen:
@@ -144,7 +151,8 @@ corner. If someone stands behind the spell card, the card moves to the other sid
 where people are, and drawn on the screen. It is not recorded, and nothing leaves the device: the app
 answers every web request the page makes and refuses any that is not for its own files. The camera is
 on only while a wand has moved in the last minute or so and the app is on the screen. The first time,
-the device asks whether to allow it.
+the device asks whether to allow it. If the answer was no, or nobody has been asked, the badge has a
+gold ring ("Tap to allow the camera"), and tapping it puts the question again, wand or no wand.
 
 **How it works** (all in `www/`):
 

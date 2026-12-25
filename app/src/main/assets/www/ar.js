@@ -92,12 +92,13 @@ class Looker {
 /**
  * @param stage the Stage
  * @param players Map of id -> Player (app.js)
- * @param onState(code) for the badge: unavailable, off, ready, looking, on, denied, covered, failed
+ * @param permission what the device says about the camera: allowed, ask, refused or blocked (undefined: it does not say)
+ * @param onState(code) for the badge: unavailable, off, ask, ready, looking, on, denied, blocked, covered, failed
  * @param onShow(shown) AR mode came on or went off
  * @param onHeld(player) called every few seconds for a wand the camera is following
  * @param onTip() the camera found that the wands' ends were swapped, and put it right
  */
-export function startAr({ stage, players, onState = () => {}, onShow = () => {}, onHeld = () => {}, onTip = () => {} }) {
+export function startAr({ stage, players, permission, onState = () => {}, onShow = () => {}, onHeld = () => {}, onTip = () => {} }) {
   const view = new View(stage.fov);
   const people = new People(view);
   const pairing = new Pairing();
@@ -109,7 +110,8 @@ export function startAr({ stage, players, onState = () => {}, onShow = () => {},
   let camera = null; // { video, stream }
   let opening = false;
   let retryAt = 0;
-  let refused = false; // the camera was denied: wait to be asked
+  let allowed = permission; // the device's answer about the camera, as last heard
+  let refused = permission === 'refused' || permission === 'blocked'; // wait to be asked
   let solo = null; // quick, one person
   let crowd = null; // slower, several
   let several = false; // which of them is in charge
@@ -183,6 +185,14 @@ export function startAr({ stage, players, onState = () => {}, onShow = () => {},
     onState(next);
   }
 
+  /** The state with the camera off. What stands in the way is said at once, not when a wand is picked up. */
+  function resting() {
+    if (!supported) return 'unavailable';
+    if (!enabled) return 'off';
+    if (refused) return allowed === 'blocked' ? 'blocked' : 'denied';
+    return allowed === 'ask' ? 'ask' : 'ready';
+  }
+
   async function openCamera() {
     if (opening || camera || performance.now() < retryAt) return;
     opening = true;
@@ -220,13 +230,14 @@ export function startAr({ stage, players, onState = () => {}, onShow = () => {},
       console.log(`AR: camera "${track.label}" ${video.videoWidth}x${video.videoHeight} at ${s.frameRate ?? '?'}`);
       video.requestVideoFrameCallback(onFrame);
       refused = false;
+      allowed &&= 'allowed';
     } catch (err) {
       closeCamera();
       console.log(`AR: no camera: ${err.name}: ${err.message}`);
       refused = err.name === 'NotAllowedError';
       retryAt = performance.now() + RETRY_MS;
       failure = `${err.name}`;
-      set(refused ? 'denied' : 'failed');
+      set(refused ? resting() : 'failed');
     } finally {
       opening = false;
     }
@@ -475,7 +486,7 @@ export function startAr({ stage, players, onState = () => {}, onShow = () => {},
     } else if (camera) {
       closeCamera();
     }
-    if (!camera && !opening && !['denied', 'failed', 'covered'].includes(state)) set(!supported ? 'unavailable' : enabled ? 'ready' : 'off');
+    if (!camera && !opening && !['failed', 'covered'].includes(state)) set(resting());
     if (!camera && solo && now - wantedAt > UNLOAD_MS) unload();
 
     people.expire(now - delay);
@@ -558,10 +569,13 @@ export function startAr({ stage, players, onState = () => {}, onShow = () => {},
       return o && o.gone === null && o.age > 0 ? o : null;
     },
 
-    /** The badge was tapped: turn AR mode on or off, or ask for the camera again. @returns whether it is on */
+    /** What the device last said about the camera (see `permission`). */
+    get allowed() { return allowed; },
+
+    /** The badge was tapped: turn AR mode on or off, or try the camera again. @returns whether it is on */
     toggle() {
-      if (state === 'denied' || state === 'failed') {
-        refused = false;
+      if (['ask', 'denied', 'blocked', 'failed'].includes(state)) {
+        if (!allowed) refused = false; // no device to put the question: opening the camera does
         retryAt = 0;
         state = '';
         return true;
@@ -580,17 +594,20 @@ export function startAr({ stage, players, onState = () => {}, onShow = () => {},
       else retryAt = 0;
     },
 
-    /** The camera question on the device was answered. */
-    answered() {
-      refused = false;
+    /** The camera question on the device was answered, or its settings were changed. */
+    answered(code) {
+      if (code === allowed && refused === (code !== 'allowed' && code !== 'ask')) return;
+      allowed = code;
+      refused = code === 'refused' || code === 'blocked';
       retryAt = 0;
-      if (state === 'denied') state = '';
+      if (refused) closeCamera();
+      if (state === 'failed') state = '';
     },
 
     /** For the debug panel: how it is going, in numbers. No pictures. */
     get report() {
       return {
-        state, shown, failure, several, people: people.list.length, looks, delay: Math.round(delay), every: Math.round(lookEvery),
+        state, shown, allowed, failure, several, people: people.list.length, looks, delay: Math.round(delay), every: Math.round(lookEvery),
         ms: [solo?.ms, crowd?.ms].map((m) => Math.round(m ?? 0)), loaded: [Boolean(solo?.ready), Boolean(crowd?.ready)],
         wands: [...wands].map(([player, w]) => ({
           name: player.wand.name, match: w.match && { ...w.match }, likes: pairing.likes(player.wand.id).map(([k, v]) => [k, +v.toFixed(2)]),

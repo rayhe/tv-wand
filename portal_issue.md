@@ -148,6 +148,23 @@ So the only thing between an app and Bluetooth LE on this device is the feature 
 We do not know whether leaving the feature out was intended. If it was, it would help to have that
 documented, since the hardware and the service are otherwise fully present.
 
+## Also worth knowing: a killed scanner makes later scans deaf
+
+Declaring the feature would let apps scan, and they would then meet a fault in Android 9's own
+Bluetooth app. We saw it on this Portal through the workaround below.
+
+If an app dies while it is scanning, its entry can stay in the service's scanner list after its number
+has been released. The next scan can be given the same number. `ContextMap.getById()` and
+`ContextMap.remove()` both take the first entry with that number, so results go to the dead entry, and
+stopping the new scan removes the old entry instead of the new one. The new scan reports success,
+`dumpsys bluetooth_manager` counts results for it, and `onScanResult` is never called. With two or more
+such entries it does not recover by restarting the scan, because each scan inherits the entry of the
+one before it. Here an app stayed deaf for nearly 17 hours like that.
+
+One more `IBluetoothGatt.unregisterScanner(id)` for the same number clears it at once. The relevant
+source is [`ContextMap.java`](https://android.googlesource.com/platform/packages/apps/Bluetooth/+/refs/tags/android-9.0.0_r1/src/com/android/bluetooth/gatt/ContextMap.java)
+and `GattService.unregisterScanner`.
+
 ## Suggested fix
 
 Declare the feature. Either add one line beside the existing Bluetooth line in
