@@ -8,6 +8,7 @@
 // arm reaches for wherever the wand is.
 
 import * as THREE from 'three';
+import { discard, fuse, fused } from './fuse.js';
 
 // ---------- Look, chosen deterministically from the wand's name ----------
 
@@ -20,9 +21,9 @@ const ROBES = [
 const HAIR = [0x1b1b1b, 0x5a3420, 0xa0522d, 0xd8b26a, 0xcfcfd8, 0x7a3fb0, 0xb03a2e, 0x2a4fa0];
 const BEARD = [0xf2f2f2, 0xb8b8b8, 0x6a4024, 0x9a6a35, 0x2a2a2a];
 
-const WITCH_NAMES = ['Morwenna', 'Elspeth', 'Isolde', 'Briallen', 'Seraphine', 'Tamsin', 'Wren', 'Odalys',
+export const WITCH_NAMES = ['Morwenna', 'Elspeth', 'Isolde', 'Briallen', 'Seraphine', 'Tamsin', 'Wren', 'Odalys',
   'Marigold', 'Ysolde', 'Calla', 'Rosalind', 'Nerys', 'Ottilie', 'Saffi', 'Liesel'];
-const WIZARD_NAMES = ['Alaric', 'Bartholomew', 'Caspian', 'Ignatius', 'Osric', 'Peregrine', 'Thaddeus', 'Barnaby',
+export const WIZARD_NAMES = ['Alaric', 'Bartholomew', 'Caspian', 'Ignatius', 'Osric', 'Peregrine', 'Thaddeus', 'Barnaby',
   'Fenwick', 'Leopold', 'Mordecai', 'Silas', 'Ambrose', 'Evander', 'Hollis', 'Quillon'];
 const EPITHETS = ['the Bright', 'of the Hollow', 'Starweaver', 'Moonwhisper', 'the Wise', 'Emberheart',
   'Thornwood', 'Mistvale', 'the Bold', 'Quickfinger', 'Silverleaf', 'Stormcaller', 'Duskmantle', 'of the Fen',
@@ -49,10 +50,14 @@ function rng(seed) {
 
 const pick = (r, list) => list[Math.floor(r() * list.length)];
 
-/** A stable look and name for a wand. */
-export function designFor(key) {
+/**
+ * A stable look and name for a wand.
+ * @param kind 'witch' or 'wizard'; left out, the wand's name decides
+ */
+export function designFor(key, kind = null) {
   const r = rng(hashString(key));
-  const kind = r() < 0.5 ? 'witch' : 'wizard';
+  const rolled = r() < 0.5 ? 'witch' : 'wizard';
+  if (kind !== 'witch' && kind !== 'wizard') kind = rolled;
   const [robe, trim] = pick(r, ROBES);
   return {
     kind,
@@ -69,7 +74,7 @@ export function designFor(key) {
 
 // ---------- Geometry helpers ----------
 
-function mat(color, extra = {}) {
+export function mat(color, extra = {}) {
   return new THREE.MeshStandardMaterial({ color, roughness: 0.85, metalness: 0, flatShading: true, ...extra });
 }
 
@@ -102,6 +107,67 @@ export function glowMap() {
   glowTexture = new THREE.CanvasTexture(c);
   glowTexture.colorSpace = THREE.SRGBColorSpace;
   return glowTexture;
+}
+
+/** The pointed hat, built from stacked frustums that each bend a little. It sits on y = 0. */
+export function hatFor(d) {
+  const trim = mat(d.trim, { roughness: 0.5, metalness: 0.3 });
+  const hatMat = mat(d.robe, { roughness: 0.9 });
+  const hat = new THREE.Group();
+  hat.rotation.z = d.hatTilt * 0.3;
+  const brim = new THREE.Mesh(new THREE.CylinderGeometry(d.kind === 'witch' ? 0.3 : 0.25, 0.27, 0.02, 20), hatMat);
+  hat.add(brim);
+  const band = new THREE.Mesh(new THREE.CylinderGeometry(0.152, 0.155, 0.04, 16), trim);
+  band.position.y = 0.03;
+  hat.add(band);
+  const tall = d.kind === 'witch' ? 0.62 : 0.5;
+  const radii = [0.15, 0.11, 0.07, 0.035, 0.004];
+  let parent = hat;
+  let y = 0.01;
+  for (let i = 0; i < 4; i++) {
+    const h = tall / 4;
+    const seg = new THREE.Group();
+    seg.position.y = y;
+    seg.rotation.x = i === 0 ? 0 : -0.12 - (d.kind === 'witch' ? 0.1 : 0.03) * i;
+    seg.rotation.z = d.hatTilt * (i / 4);
+    parent.add(seg);
+    const mesh = new THREE.Mesh(new THREE.CylinderGeometry(radii[i + 1], radii[i], h, 12), hatMat);
+    mesh.position.y = h / 2;
+    seg.add(mesh);
+    parent = seg;
+    y = h;
+  }
+  if (d.kind === 'wizard') {
+    const star = new THREE.Mesh(new THREE.OctahedronGeometry(0.035), mat(0xffe08a, { emissive: 0x806020 }));
+    star.position.set(0, 0.12, 0.125);
+    hat.add(star);
+  } else {
+    // A bow on the hat band.
+    for (const s of [-1, 1]) {
+      const loop = new THREE.Mesh(new THREE.ConeGeometry(0.04, 0.075, 4), trim);
+      loop.rotation.z = s * Math.PI / 2; // points in, towards the knot
+      loop.position.set(s * 0.04, 0.035, 0.16);
+      hat.add(loop);
+    }
+    const knot = new THREE.Mesh(new THREE.SphereGeometry(0.018, 6, 5), trim);
+    knot.position.set(0, 0.035, 0.162);
+    hat.add(knot);
+  }
+  return hat;
+}
+
+/** A wizard's beard and moustache, hung from the mouth at the origin. */
+export function beardFor(d) {
+  const beardMat = mat(d.beard);
+  const g = new THREE.Group();
+  const beard = new THREE.Mesh(new THREE.ConeGeometry(0.12, 0.42, 8), beardMat);
+  beard.rotation.x = Math.PI - 0.25; // point down, tip forward over the chest
+  beard.position.set(0, -0.235, -0.035);
+  g.add(beard);
+  const tache = new THREE.Mesh(new THREE.TorusGeometry(0.05, 0.016, 5, 10, Math.PI), beardMat);
+  tache.rotation.z = Math.PI;
+  g.add(tache);
+  return g;
 }
 
 export const WAND_TIP = 0.34; // wand-local X of the tip, metres
@@ -144,6 +210,13 @@ export class Avatar {
     this.body.scale.setScalar(0.001);
   }
 
+  /** Become somebody else (witch to wizard, say) where it stands. */
+  restyle(design) {
+    this.design = design;
+    for (const part of [...this.body.children, this.shadow]) discard(part);
+    this._build();
+  }
+
   _build() {
     const d = this.design;
     const robe = mat(d.robe);
@@ -152,27 +225,24 @@ export class Avatar {
     const dark = mat(0x1a1420);
 
     // Lower robe, to the hips.
-    this.body.add(lathe([[0.001, 0], [0.47, 0], [0.45, 0.07], [0.37, 0.5], [0.27, 0.95], [0.001, 0.95]], 14, robe));
+    const skirt = lathe([[0.001, 0], [0.47, 0], [0.45, 0.07], [0.37, 0.5], [0.27, 0.95], [0.001, 0.95]], 14, robe);
     const hem = new THREE.Mesh(new THREE.TorusGeometry(0.455, 0.025, 5, 20), trim);
     hem.rotation.x = Math.PI / 2;
     hem.position.y = 0.05;
-    this.body.add(hem);
+    this.body.add(fused([skirt, hem]));
 
     // Everything above the hips leans and twists as one.
     this.upper = new THREE.Group();
     this.upper.position.y = 0.95;
     this.body.add(this.upper);
-    this.upper.add(lathe([[0.27, 0], [0.29, 0.18], [0.26, 0.36], [0.14, 0.46], [0.06, 0.5], [0.001, 0.5]], 14, robe));
+    const chest = lathe([[0.27, 0], [0.29, 0.18], [0.26, 0.36], [0.14, 0.46], [0.06, 0.5], [0.001, 0.5]], 14, robe);
     const sash = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.28, 0.06, 14), trim);
     sash.position.y = 0.03;
-    this.upper.add(sash);
     const clasp = new THREE.Mesh(new THREE.OctahedronGeometry(0.03), trim);
     clasp.position.set(0, 0.42, 0.13);
-    this.upper.add(clasp);
-
     const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.055, 0.08, 8), skin);
     neck.position.y = 0.52;
-    this.upper.add(neck);
+    this.upper.add(fused([chest, sash, clasp, neck]));
 
     // Head.
     this.head = new THREE.Group();
@@ -194,15 +264,9 @@ export class Avatar {
     this.head.add(nose);
 
     if (d.kind === 'wizard') {
-      const beardMat = mat(d.beard);
-      const beard = new THREE.Mesh(new THREE.ConeGeometry(0.12, 0.42, 8), beardMat);
-      beard.rotation.x = Math.PI - 0.25; // point down, tip forward over the chest
-      beard.position.set(0, -0.27, 0.08);
+      const beard = beardFor(d);
+      beard.position.set(0, -0.035, 0.115);
       this.head.add(beard);
-      const tache = new THREE.Mesh(new THREE.TorusGeometry(0.05, 0.016, 5, 10, Math.PI), beardMat);
-      tache.rotation.z = Math.PI;
-      tache.position.set(0, -0.035, 0.115);
-      this.head.add(tache);
     } else {
       const hairMat = mat(d.hair, { side: THREE.DoubleSide });
       // Tilted back so its front edge sits above the eyes.
@@ -217,41 +281,27 @@ export class Avatar {
       mouth.rotation.z = Math.PI;
       mouth.position.set(0, -0.055, 0.118);
       this.head.add(mouth);
+      const blush = mat(0xf08a9a, { roughness: 0.9 });
+      for (const s of [-1, 1]) {
+        const cheek = new THREE.Mesh(new THREE.SphereGeometry(0.024, 8, 6), blush);
+        cheek.scale.z = 0.3;
+        cheek.position.set(s * 0.078, -0.03, 0.098);
+        this.head.add(cheek);
+        // A plait over each shoulder.
+        const plait = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.018, 0.34, 6), hairMat);
+        plait.position.set(s * 0.125, -0.24, 0.05);
+        plait.rotation.z = s * 0.12;
+        this.head.add(plait);
+        const tie = new THREE.Mesh(new THREE.SphereGeometry(0.026, 6, 5), trim);
+        tie.position.set(s * 0.145, -0.4, 0.05);
+        this.head.add(tie);
+      }
     }
 
-    // Pointed hat, built from stacked frustums that each bend a little.
-    const hatMat = mat(d.robe, { roughness: 0.9 });
-    const hat = new THREE.Group();
+    const hat = hatFor(d);
     hat.position.y = 0.075;
-    hat.rotation.z = d.hatTilt * 0.3;
     this.head.add(hat);
-    const brim = new THREE.Mesh(new THREE.CylinderGeometry(d.kind === 'witch' ? 0.3 : 0.25, 0.27, 0.02, 20), hatMat);
-    hat.add(brim);
-    const band = new THREE.Mesh(new THREE.CylinderGeometry(0.152, 0.155, 0.04, 16), trim);
-    band.position.y = 0.03;
-    hat.add(band);
-    const tall = d.kind === 'witch' ? 0.62 : 0.5;
-    const radii = [0.15, 0.11, 0.07, 0.035, 0.004];
-    let parent = hat;
-    let y = 0.01;
-    for (let i = 0; i < 4; i++) {
-      const h = tall / 4;
-      const seg = new THREE.Group();
-      seg.position.y = y;
-      seg.rotation.x = i === 0 ? 0 : -0.12 - (d.kind === 'witch' ? 0.1 : 0.03) * i;
-      seg.rotation.z = d.hatTilt * (i / 4);
-      parent.add(seg);
-      const mesh = new THREE.Mesh(new THREE.CylinderGeometry(radii[i + 1], radii[i], h, 12), hatMat);
-      mesh.position.y = h / 2;
-      seg.add(mesh);
-      parent = seg;
-      y = h;
-    }
-    if (d.kind === 'wizard') {
-      const star = new THREE.Mesh(new THREE.OctahedronGeometry(0.035), mat(0xffe08a, { emissive: 0x806020 }));
-      star.position.set(0, 0.12, 0.125);
-      hat.add(star);
-    }
+    this.head.add(fuse(this.head, { side: THREE.DoubleSide }));
 
     // Arms. The avatar faces +Z, so +X is its left hand: screen-right, the wand side.
     this.wandArm = this._arm(1, robe, trim, skin);
@@ -261,10 +311,12 @@ export class Avatar {
     this.wand = new THREE.Group();
     const handleMat = mat(0x3b2a1e, { flatShading: false, roughness: 0.6 });
     const shaftMat = mat(0x6b4a30, { flatShading: false, roughness: 0.5 });
-    this.wand.add(segmentX(-0.07, -0.055, 0.011, 0.016, handleMat));
-    this.wand.add(segmentX(-0.055, 0.07, 0.016, 0.014, handleMat));
-    this.wand.add(segmentX(0.07, 0.085, 0.014, 0.011, mat(0x2a1d14)));
-    this.wand.add(segmentX(0.085, WAND_TIP, 0.009, 0.0035, shaftMat));
+    this.wand.add(fused([
+      segmentX(-0.07, -0.055, 0.011, 0.016, handleMat),
+      segmentX(-0.055, 0.07, 0.016, 0.014, handleMat),
+      segmentX(0.07, 0.085, 0.014, 0.011, mat(0x2a1d14)),
+      segmentX(0.085, WAND_TIP, 0.009, 0.0035, shaftMat),
+    ]));
     this.tipMat = new THREE.MeshBasicMaterial({ color: 0xfff2c0 });
     const tipBall = new THREE.Mesh(new THREE.SphereGeometry(0.008, 8, 6), this.tipMat);
     tipBall.position.x = WAND_TIP;
@@ -285,37 +337,34 @@ export class Avatar {
     shadow.rotation.x = -Math.PI / 2;
     shadow.position.y = 0.004;
     this.root.add(shadow);
+    this.shadow = shadow;
   }
 
   _arm(side, robe, trim, skin) {
     const shoulder = new THREE.Group();
     shoulder.position.set(side * 0.25, 0.4, 0);
     this.upper.add(shoulder);
-    const ball = new THREE.Mesh(new THREE.SphereGeometry(0.07, 8, 6), robe);
-    shoulder.add(ball);
+    shoulder.add(fused([new THREE.Mesh(new THREE.SphereGeometry(0.07, 8, 6), robe)]));
 
     const upperArm = new THREE.Group();
     shoulder.add(upperArm);
     const sleeve = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.07, UPPER_ARM, 8), robe);
     sleeve.position.y = -UPPER_ARM / 2;
-    upperArm.add(sleeve);
+    upperArm.add(fused([sleeve]));
 
     const elbow = new THREE.Group();
     elbow.position.y = -UPPER_ARM;
     upperArm.add(elbow);
     const fore = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.065, 0.24, 8, 1, true), mat(this.design.robe, { side: THREE.DoubleSide }));
     fore.position.y = -0.12;
-    elbow.add(fore);
     const cuff = new THREE.Mesh(new THREE.TorusGeometry(0.105, 0.012, 4, 12), trim);
     cuff.rotation.x = Math.PI / 2;
     cuff.position.y = -0.235;
-    elbow.add(cuff);
     const wrist = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.035, 0.08, 6), skin);
     wrist.position.y = -0.24;
-    elbow.add(wrist);
     const hand = new THREE.Mesh(new THREE.IcosahedronGeometry(0.045, 0), skin);
     hand.position.y = -FOREARM;
-    elbow.add(hand);
+    elbow.add(fused([fore, cuff, wrist, hand], { side: THREE.DoubleSide }));
     return { side, shoulder, upperArm, elbow };
   }
 

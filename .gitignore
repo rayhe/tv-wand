@@ -5,3 +5,10 @@ local.properties
 *.apk
 .idea/
 *.iml
+# Fetched by tools/get_speech.py
+app/libs/*.aar
+app/src/speech/assets/kws/*.onnx
+app/src/speech/assets/kws/tokens.txt
+# Fetched by tools/get_tracker.py
+app/src/camera/assets/www/vendor/mediapipe/
+__pycache__/
