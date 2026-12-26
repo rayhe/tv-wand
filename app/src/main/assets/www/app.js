@@ -167,8 +167,20 @@ function thin(points) {
   return out;
 }
 
+// A wand that drops out for a moment (out of reach, or low on charge) comes back
+// as who it was, stars and all. After this long it is somebody's new game.
+const KEEP_MS = 10 * 60_000;
+const BLINK_MS = 60_000; // away for less than this, and nobody is welcomed again
+const kept = new Map(); // wand name -> what its player left behind
+
+/** What this wand's player had when it dropped out, if that was not long ago. */
+function keptFor(name) {
+  const k = kept.get(name);
+  return k && performance.now() - k.at < KEEP_MS ? k : null;
+}
+
 class Player {
-  constructor(wand, { demo = false, design = null } = {}) {
+  constructor(wand, { demo = false, design = null, was = null } = {}) {
     this.wand = wand;
     this.demo = demo;
     // A demo wizard, or one of the relay's pretend wands: nobody is holding it.
@@ -198,6 +210,10 @@ class Player {
     this.inkDirty = false;
     this.peekedAt = 0;
     this.matchMs = 0; // what one look for the card's spell costs, smoothed (telemetry)
+    if (was) {
+      const { spells, stars, wonRound, lastSpell, voiceName } = was;
+      Object.assign(this, { spells, stars, wonRound, lastSpell, voiceName });
+    }
 
     this.tag = document.createElement('div');
     this.tag.className = 'tag';
@@ -242,8 +258,10 @@ class Player {
     this.renderTag();
     if (!demo) {
       chime('join');
-      say([['herald', `Welcome, ${this.design.name.split(' ')[0]}!`]], { now: true });
-      say(introLine(lessons.lesson));
+      if (!was || performance.now() - was.at > BLINK_MS) {
+        say([['herald', `Welcome, ${this.design.name.split(' ')[0]}!`]], { now: true });
+        say(introLine(lessons.lesson));
+      }
       lastProgressAt = performance.now();
     }
   }
@@ -461,6 +479,10 @@ class Player {
   }
 
   leave() {
+    if (!this.demo) {
+      const { design, spells, stars, wonRound, lastSpell, voiceName } = this;
+      kept.set(this.wand.name, { at: performance.now(), design, spells, stars, wonRound, lastSpell, voiceName });
+    }
     ritual.leave(this);
     stage.remove(this.avatar);
     lessons.settle(this, this.colour, null, 'none');
@@ -542,6 +564,13 @@ function freshDesign(name, kind = null, except = null) {
   return design;
 }
 
+/** The costume a wand had before it dropped out, unless somebody has taken the name meanwhile. */
+function designAgain(was) {
+  if (!was) return null;
+  const first = was.design.name.split(' ')[0];
+  return [...players.values()].some((p) => p.design.name.split(' ')[0] === first) ? null : was.design;
+}
+
 /** Witch or wizard for this wand: what it was last swapped to, else the default. */
 function kindFor(name) {
   const kept = recall(`kind:${name}`);
@@ -568,7 +597,8 @@ function addNativeWand(id, name) {
   connecting.delete(id);
   if (players.has(id)) return;
   const wand = new NativeWand(id, name, wandTransport);
-  const player = new Player(wand, { design: freshDesign(wand.name, kindFor(wand.name)) });
+  const was = keptFor(wand.name);
+  const player = new Player(wand, { was, design: designAgain(was) ?? freshDesign(wand.name, kindFor(wand.name)) });
   players.set(id, player);
   wand.open().catch(() => {});
 }
